@@ -1,0 +1,53 @@
+const jwt = require('jsonwebtoken');
+const config = require('../config');
+const { one } = require('../db/pool');
+const { unauthorized, forbidden } = require('../utils/errors');
+
+const COOKIE = 'wh_token';
+
+function signToken(user) {
+  return jwt.sign({ sub: user.id, role: user.role }, config.jwtSecret, { expiresIn: config.jwtExpiresIn });
+}
+
+function cookieOptions() {
+  return { httpOnly: true, sameSite: 'lax', secure: config.isProd, path: '/', maxAge: 7 * 24 * 3600 * 1000 };
+}
+
+function readToken(req) {
+  const header = req.headers.authorization || '';
+  if (header.startsWith('Bearer ')) return header.slice(7);
+  return req.cookies?.[COOKIE] || null;
+}
+
+/** Load the session user, rejecting deactivated users and users of suspended/archived companies. */
+async function loadSessionUser(token) {
+  if (!token) throw unauthorized();
+  let payload;
+  try {
+    payload = jwt.verify(token, config.jwtSecret);
+  } catch {
+    throw unauthorized('Session expired, please sign in again');
+  }
+  const user = await one(
+    `SELECT u.id, u.company_id, u.full_name, u.email, u.role, u.title, u.phone, u.avatar_color, u.timezone,
+            u.date_format, u.theme, u.is_active, u.must_change_password, c.name AS company_name, c.status AS company_status
+       FROM users u LEFT JOIN companies c ON c.id = u.company_id
+      WHERE u.id = ?`,
+    [payload.sub],
+  );
+  if (!user || !user.is_active) throw unauthorized('Account is deactivated');
+  if (user.role !== 'owner' && user.company_status !== 'active') throw forbidden('Your company account is suspended');
+  return user;
+}
+
+async function authenticate(req, _res, next) {
+  req.user = await loadSessionUser(readToken(req));
+  next();
+}
+
+const requireRole = (...roles) => (req, _res, next) => {
+  if (!roles.includes(req.user.role)) throw forbidden();
+  next();
+};
+
+module.exports = { COOKIE, signToken, cookieOptions, readToken, loadSessionUser, authenticate, requireRole };

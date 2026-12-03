@@ -1,0 +1,28 @@
+const http = require('http');
+const config = require('./config');
+const app = require('./app');
+const realtime = require('./realtime');
+const { loadSessionUser, COOKIE } = require('./middleware/auth');
+const { getVisibleProject } = require('./middleware/access');
+const { memberChannel } = require('./routes/chat');
+const { query } = require('./db/pool');
+
+function readTokenFromHandshake(socket) {
+  if (socket.handshake.auth?.token) return socket.handshake.auth.token;
+  const raw = socket.handshake.headers.cookie || '';
+  const match = raw.split(';').map((c) => c.trim()).find((c) => c.startsWith(`${COOKIE}=`));
+  return match ? decodeURIComponent(match.slice(COOKIE.length + 1)) : null;
+}
+
+const server = http.createServer(app);
+realtime.attach(server, {
+  loadSessionUser,
+  readTokenFromHandshake,
+  canJoinProject: async (user, projectId) => !!(await getVisibleProject(user, projectId)),
+  canJoinChannel: async (user, channelId) => !!(await memberChannel(user, channelId)),
+  onSeen: (userId) => query('UPDATE users SET last_seen_at = NOW() WHERE id = ?', [userId]).catch(() => {}),
+});
+
+server.listen(config.port, () => {
+  console.log(`API listening on http://localhost:${config.port}`);
+});
