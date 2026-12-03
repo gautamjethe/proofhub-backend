@@ -5,7 +5,7 @@ const realtime = require('./realtime');
 const { loadSessionUser, COOKIE } = require('./middleware/auth');
 const { getVisibleProject } = require('./middleware/access');
 const { memberChannel } = require('./routes/chat');
-const { query } = require('./db/pool');
+const { query, pool } = require('./db/pool');
 
 function readTokenFromHandshake(socket) {
   if (socket.handshake.auth?.token) return socket.handshake.auth.token;
@@ -26,4 +26,13 @@ const PORT = Number(process.env.PORT || config.port);
 
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`API listening on port ${PORT}`);
+
+  pool.getConnection()
+    .then(connection => {
+      console.log("MYSQL CONNECTED SUCCESSFULLY");
+      connection.release();
+    })
+    .catch(error => {
+      console.error("MYSQL CONNECTION FAILED:", error.message);
+    });
 });
