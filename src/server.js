@@ -22,7 +22,8 @@ realtime.attach(server, {
   canJoinChannel: async (user, channelId) => !!(await memberChannel(user, channelId)),
   onSeen: (userId) => query('UPDATE users SET last_seen_at = NOW() WHERE id = ?', [userId]).catch(() => {}),
 });
+const PORT = Number(process.env.PORT || config.port);
 
-server.listen(config.port, () => {
-  console.log(`API listening on http://localhost:${config.port}`);
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`API listening on port ${PORT}`);
 });
