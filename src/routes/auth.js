@@ -4,7 +4,7 @@ const { z } = require('zod');
 const { one, query } = require('../db/pool');
 const { validate } = require('../utils/validate');
 const { HttpError, unauthorized, forbidden, badRequest } = require('../utils/errors');
-const { COOKIE, signToken, cookieOptions, authenticate } = require('../middleware/auth');
+const { COOKIE, signToken, signSocketToken, cookieOptions, authenticate } = require('../middleware/auth');
 
 const publicUser = (u) => ({
   id: u.id, company_id: u.company_id, company_name: u.company_name ?? null, full_name: u.full_name, email: u.email,
@@ -55,6 +55,9 @@ router.post('/logout', (_req, res) => {
 });
 
 router.get('/me', authenticate, (req, res) => res.json({ user: publicUser(req.user) }));
+
+// Fetched through the same-origin proxy, then sent in the Socket.io handshake.
+router.get('/socket-token', authenticate, (req, res) => res.json({ token: signSocketToken(req.user) }));
 
 router.patch('/me', authenticate, async (req, res) => {
   const data = validate(z.object({

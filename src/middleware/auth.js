@@ -9,6 +9,11 @@ function signToken(user) {
   return jwt.sign({ sub: user.id, role: user.role }, config.jwtSecret, { expiresIn: config.jwtExpiresIn });
 }
 
+/** Short-lived token used only to open the realtime socket (the browser may connect to a different domain than the cookie's). */
+function signSocketToken(user) {
+  return jwt.sign({ sub: user.id, purpose: 'socket' }, config.jwtSecret, { expiresIn: '2m' });
+}
+
 function cookieOptions() {
   return { httpOnly: true, sameSite: 'lax', secure: config.isProd, path: '/', maxAge: 7 * 24 * 3600 * 1000 };
 }
@@ -20,7 +25,7 @@ function readToken(req) {
 }
 
 /** Load the session user, rejecting deactivated users and users of suspended/archived companies. */
-async function loadSessionUser(token) {
+async function loadSessionUser(token, { purpose } = {}) {
   if (!token) throw unauthorized();
   let payload;
   try {
@@ -28,6 +33,8 @@ async function loadSessionUser(token) {
   } catch {
     throw unauthorized('Session expired, please sign in again');
   }
+  // Session tokens have no purpose; socket tokens only open sockets and are refused by the API.
+  if ((payload.purpose || undefined) !== purpose) throw unauthorized();
   const user = await one(
     `SELECT u.id, u.company_id, u.full_name, u.email, u.role, u.title, u.phone, u.avatar_color, u.timezone,
             u.date_format, u.theme, u.is_active, u.must_change_password, c.name AS company_name, c.status AS company_status
@@ -50,4 +57,4 @@ const requireRole = (...roles) => (req, _res, next) => {
   next();
 };
 
-module.exports = { COOKIE, signToken, cookieOptions, readToken, loadSessionUser, authenticate, requireRole };
+module.exports = { COOKIE, signToken, signSocketToken, cookieOptions, readToken, loadSessionUser, authenticate, requireRole };

@@ -7,17 +7,17 @@ const { getVisibleProject } = require('./middleware/access');
 const { memberChannel } = require('./routes/chat');
 const { query, pool } = require('./db/pool');
 
-function readTokenFromHandshake(socket) {
-  if (socket.handshake.auth?.token) return socket.handshake.auth.token;
+/** Prefer the socket token from the handshake; fall back to the session cookie when the API shares the page's domain. */
+async function socketUser(socket) {
+  if (socket.handshake.auth?.token) return loadSessionUser(socket.handshake.auth.token, { purpose: 'socket' });
   const raw = socket.handshake.headers.cookie || '';
   const match = raw.split(';').map((c) => c.trim()).find((c) => c.startsWith(`${COOKIE}=`));
-  return match ? decodeURIComponent(match.slice(COOKIE.length + 1)) : null;
+  return loadSessionUser(match ? decodeURIComponent(match.slice(COOKIE.length + 1)) : null);
 }
 
 const server = http.createServer(app);
 realtime.attach(server, {
-  loadSessionUser,
-  readTokenFromHandshake,
+  socketUser,
   canJoinProject: async (user, projectId) => !!(await getVisibleProject(user, projectId)),
   canJoinChannel: async (user, channelId) => !!(await memberChannel(user, channelId)),
   onSeen: (userId) => query('UPDATE users SET last_seen_at = NOW() WHERE id = ?', [userId]).catch(() => {}),

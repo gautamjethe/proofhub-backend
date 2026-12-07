@@ -5,14 +5,14 @@
 let io = null;
 const online = new Map(); // userId -> socket count
 
-function attach(server, { loadSessionUser, readTokenFromHandshake, canJoinProject, canJoinChannel, onSeen }) {
+function attach(server, { socketUser, canJoinProject, canJoinChannel, onSeen }) {
   const { Server } = require('socket.io');
   const config = require('./config');
   io = new Server(server, { cors: { origin: config.clientOrigin, credentials: true } });
 
   io.use(async (socket, next) => {
     try {
-      socket.user = await loadSessionUser(readTokenFromHandshake(socket));
+      socket.user = await socketUser(socket);
       next();
     } catch (err) {
       next(new Error(err.message || 'unauthorized'));
