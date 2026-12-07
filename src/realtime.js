@@ -3,7 +3,7 @@
  * Routes call the helpers below; they are no-ops until the server attaches io.
  */
 let io = null;
-const online = new Map(); // userId -> socket count
+const online = new Map(); // userId -> { count, companyId, role }
 
 function attach(server, { socketUser, canJoinProject, canJoinChannel, onSeen }) {
   const { Server } = require('socket.io');
@@ -23,10 +23,14 @@ function attach(server, { socketUser, canJoinProject, canJoinChannel, onSeen }) 
     const u = socket.user;
     socket.join(`user:${u.id}`);
     if (u.company_id) socket.join(`company:${u.company_id}`);
+    if (u.role === 'owner') socket.join('owners');
 
-    const count = (online.get(u.id) || 0) + 1;
-    online.set(u.id, count);
-    if (count === 1) broadcastPresence(u, true);
+    const entry = online.get(u.id) || { count: 0, companyId: u.company_id || null, role: u.role };
+    entry.count += 1;
+    online.set(u.id, entry);
+    if (entry.count === 1) broadcastPresence(u, true);
+    // Full snapshot on every (re)connect, so clients never rely on stale page-load data.
+    socket.emit('presence:init', visibleOnline(u));
 
     socket.on('project:join', async (projectId, ack) => {
       const ok = await canJoinProject(u, projectId).catch(() => false);
@@ -47,22 +51,31 @@ function attach(server, { socketUser, canJoinProject, canJoinChannel, onSeen }) 
     });
 
     socket.on('disconnect', () => {
-      const left = (online.get(u.id) || 1) - 1;
-      if (left <= 0) {
+      const entry = online.get(u.id);
+      if (!entry || entry.count <= 1) {
         online.delete(u.id);
         broadcastPresence(u, false);
         onSeen?.(u.id);
-      } else online.set(u.id, left);
+      } else entry.count -= 1;
     });
   });
   return io;
 }
 
+/** Who this user may see as online: owners see everyone; others see their company plus platform owners. */
+function visibleOnline(u) {
+  const ids = [];
+  for (const [id, e] of online) {
+    if (u.role === 'owner' || e.role === 'owner' || (u.company_id && e.companyId === u.company_id)) ids.push(id);
+  }
+  return ids;
+}
+
 function broadcastPresence(u, isOnline) {
   if (!io) return;
   const payload = { userId: u.id, online: isOnline };
-  if (u.company_id) io.to(`company:${u.company_id}`).emit('presence', payload);
-  else io.emit('presence', payload);
+  if (u.company_id) io.to(`company:${u.company_id}`).to('owners').emit('presence', payload);
+  else io.emit('presence', payload); // owners are visible to everyone
 }
 
 const emit = (room, event, data) => io?.to(room).emit(event, data);
