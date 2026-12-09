@@ -23,6 +23,7 @@ router.get('/', async (req, res) => {
   if (!includeInactive) where.push('u.is_active = 1');
   const rows = await query(
     `SELECT u.id, u.company_id, u.full_name, u.email, u.role, u.title, u.avatar_color, u.is_active, u.last_seen_at, u.created_at,
+            ${canManageUsers(req.user) ? 'u.totp_enabled,' : ''}
             c.name AS company_name,
             (SELECT COUNT(*) FROM project_members pm WHERE pm.user_id = u.id) AS project_count
        FROM users u LEFT JOIN companies c ON c.id = u.company_id
@@ -30,7 +31,10 @@ router.get('/', async (req, res) => {
     params,
   );
   res.json({
-    users: rows.map((r) => ({ ...r, project_count: Number(r.project_count), online: realtime.isOnline(r.id) })),
+    users: rows.map(({ totp_enabled, ...r }) => ({
+      ...r, project_count: Number(r.project_count), online: realtime.isOnline(r.id),
+      ...(totp_enabled !== undefined ? { two_factor_enabled: !!totp_enabled } : {}),
+    })),
   });
 });
 
@@ -102,6 +106,14 @@ router.post('/:id/reset-password', async (req, res) => {
   const company = await one('SELECT name FROM companies WHERE id = ?', [target.company_id]);
   const mail = await sendMail(inviteEmail({ name: target.full_name, email: target.email, password, companyName: company?.name || '', role: target.role }));
   res.json({ invitation: { email: target.email, delivered: mail.delivered, temp_password: mail.delivered ? undefined : password } });
+});
+
+/** For someone who lost their phone and recovery codes: they sign in with the password alone and can set 2FA up again. */
+router.post('/:id/reset-2fa', async (req, res) => {
+  if (!canManageUsers(req.user)) throw forbidden();
+  const target = await loadManagedUser(req.user, req.params.id);
+  await query('UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_recovery = NULL, totp_last_step = NULL WHERE id = ?', [target.id]);
+  res.json({ ok: true });
 });
 
 module.exports = router;

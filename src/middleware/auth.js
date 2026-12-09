@@ -14,6 +14,17 @@ function signSocketToken(user) {
   return jwt.sign({ sub: user.id, purpose: 'socket' }, config.jwtSecret, { expiresIn: '2m' });
 }
 
+/** Proves the password (or Google) step passed; only exchangeable for a session with a valid 2FA code. */
+function signMfaToken(user) {
+  return jwt.sign({ sub: user.id, purpose: 'mfa' }, config.jwtSecret, { expiresIn: '5m' });
+}
+function verifyMfaToken(token) {
+  try {
+    const p = jwt.verify(token, config.jwtSecret);
+    return p.purpose === 'mfa' ? p.sub : null;
+  } catch { return null; }
+}
+
 function cookieOptions() {
   return { httpOnly: true, sameSite: 'lax', secure: config.isProd, path: '/', maxAge: 7 * 24 * 3600 * 1000 };
 }
@@ -37,7 +48,8 @@ async function loadSessionUser(token, { purpose } = {}) {
   if ((payload.purpose || undefined) !== purpose) throw unauthorized();
   const user = await one(
     `SELECT u.id, u.company_id, u.full_name, u.email, u.role, u.title, u.phone, u.avatar_color, u.timezone,
-            u.date_format, u.theme, u.is_active, u.must_change_password, c.name AS company_name, c.status AS company_status
+            u.date_format, u.theme, u.is_active, u.must_change_password, u.totp_enabled, u.google_sub, u.email_prefs,
+            c.name AS company_name, c.status AS company_status
        FROM users u LEFT JOIN companies c ON c.id = u.company_id
       WHERE u.id = ?`,
     [payload.sub],
@@ -57,4 +69,4 @@ const requireRole = (...roles) => (req, _res, next) => {
   next();
 };
 
-module.exports = { COOKIE, signToken, signSocketToken, cookieOptions, readToken, loadSessionUser, authenticate, requireRole };
+module.exports = { COOKIE, signToken, signSocketToken, signMfaToken, verifyMfaToken, cookieOptions, readToken, loadSessionUser, authenticate, requireRole };

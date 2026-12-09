@@ -6,6 +6,7 @@ const { loadSessionUser, COOKIE } = require('./middleware/auth');
 const { getVisibleProject } = require('./middleware/access');
 const { memberChannel } = require('./routes/chat');
 const { query, pool } = require('./db/pool');
+const { startReminderScheduler } = require('./utils/reminders');
 
 /** Prefer the socket token from the handshake; fall back to the session cookie when the API shares the page's domain. */
 async function socketUser(socket) {
@@ -26,6 +27,7 @@ const PORT = Number(process.env.PORT || config.port);
 
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`API listening on port ${PORT}`);
+  startReminderScheduler();
 
   pool.getConnection()
     .then(connection => {

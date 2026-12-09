@@ -21,6 +21,11 @@ const config = {
   uploadDir: require('path').resolve(__dirname, '..', process.env.UPLOAD_DIR || 'uploads'),
   maxUploadBytes: Number(process.env.MAX_UPLOAD_MB || 25) * 1024 * 1024,
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
+  // Google sign-in (optional). Redirect URI to register: <CLIENT_ORIGIN>/api/auth/google/callback
+  google: {
+    clientId: process.env.GOOGLE_CLIENT_ID || '',
+    clientSecret: process.env.GOOGLE_CLIENT_SECRET || '',
+  },
   smtp: {
     host: process.env.SMTP_HOST || '',
     port: Number(process.env.SMTP_PORT || 587),

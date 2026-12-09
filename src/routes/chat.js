@@ -8,6 +8,8 @@ const { uuid } = require('../utils/ids');
 const { placeholders } = require('../utils/format');
 const realtime = require('../realtime');
 const { receive, insertFiles } = require('./files');
+const { readPrefs } = require('../utils/prefs');
+const { queueMail, notificationEmail } = require('../utils/mailer');
 
 const REACTIONS = ['👍', '❤️', '😂', '🎉', '😮', '😢', '🙏', '✅'];
 
@@ -139,6 +141,31 @@ router.get('/chat/channels/:id/messages', async (req, res) => {
   res.json({ messages: rows.reverse(), read_state: others, has_more: rows.length === 50 });
 });
 
+/** Email members who are offline, at most once per person per channel every 30 minutes. */
+const lastChatEmail = new Map();
+const CHAT_EMAIL_GAP = 30 * 60 * 1000;
+async function emailOfflineMembers(sender, ch, body) {
+  const members = await query(
+    `SELECT u.id, u.email, u.email_prefs FROM chat_members m JOIN users u ON u.id = m.user_id
+      WHERE m.channel_id = ? AND u.id <> ? AND u.is_active = 1`,
+    [ch.id, sender.id],
+  );
+  const now = Date.now();
+  for (const u of members) {
+    if (realtime.isOnline(u.id) || !readPrefs(u.email_prefs).chat) continue;
+    const key = `${u.id}|${ch.id}`;
+    if (now - (lastChatEmail.get(key) || 0) < CHAT_EMAIL_GAP) continue;
+    lastChatEmail.set(key, now);
+    const where = ch.type === 'direct' ? 'sent you a message' : `posted in ${ch.name || 'a group chat'}`;
+    const preview = body ? (body.length > 280 ? `${body.slice(0, 280)}…` : body) : 'Shared a file';
+    queueMail(notificationEmail({
+      to: u.email, subject: `${sender.full_name} ${where}`, heading: `${sender.full_name} ${where}`,
+      body: preview, link: `/chat?c=${ch.id}`,
+    }));
+  }
+  if (lastChatEmail.size > 5000) for (const [k, t] of lastChatEmail) if (now - t > CHAT_EMAIL_GAP) lastChatEmail.delete(k);
+}
+
 async function createMessage(req, ch, { body, replyToId, files = [] }) {
   if (replyToId && !(await one('SELECT id FROM chat_messages WHERE id = ? AND channel_id = ?', [replyToId, ch.id]))) {
     throw badRequest('Reply target not found');
@@ -151,6 +178,7 @@ async function createMessage(req, ch, { body, replyToId, files = [] }) {
   const [message] = await hydrateMessages(await query(`${MESSAGE_SELECT} WHERE x.id = ?`, [id]));
   // Members get the message in their personal room so unread badges update even when the chat is closed.
   await broadcast(ch.id, 'chat:message', message);
+  if (ch.type !== 'saved') emailOfflineMembers(req.user, ch, body).catch((err) => console.error('chat email failed:', err.message));
   return message;
 }
 

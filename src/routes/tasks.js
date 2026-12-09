@@ -11,6 +11,7 @@ const { placeholders, parseJson, today } = require('../utils/format');
 const { logActivity } = require('../utils/activity');
 const { notify } = require('../utils/notify');
 const realtime = require('../realtime');
+const { relativeRemindAt, recomputeForTask } = require('../utils/reminders');
 
 const dateField = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD').nullable().optional();
 const labelSchema = z.array(z.object({ name: z.string().trim().min(1).max(40), color: z.string().max(16) })).max(20);
@@ -54,6 +55,29 @@ async function loadTask(user, taskId) {
   const project = await getVisibleProject(user, task.project_id);
   const assigneeIds = (await query('SELECT user_id FROM task_assignees WHERE task_id = ?', [task.id])).map((r) => r.user_id);
   return { task, project, assigneeIds };
+}
+
+/** Everyone who hears about a task's changes: assignees, the creator and followers. */
+async function watcherIds(task, assigneeIds) {
+  const followers = (await query('SELECT user_id FROM task_followers WHERE task_id = ?', [task.id])).map((r) => r.user_id);
+  return [...new Set([...assigneeIds, task.created_by, ...followers].filter(Boolean))];
+}
+
+const follow = (taskId, userId) => query('INSERT IGNORE INTO task_followers (task_id, user_id) VALUES (?,?)', [taskId, userId]);
+
+async function loadFollowers(taskId) {
+  return query(
+    `SELECT u.id, u.full_name, u.avatar_color FROM task_followers f JOIN users u ON u.id = f.user_id
+      WHERE f.task_id = ? ORDER BY u.full_name`,
+    [taskId],
+  );
+}
+
+async function loadReminders(taskId, userId) {
+  return query(
+    'SELECT id, offset_days, remind_time, remind_at, sent_at, created_at FROM task_reminders WHERE task_id = ? AND user_id = ? ORDER BY remind_at IS NULL, remind_at',
+    [taskId, userId],
+  );
 }
 
 /** Managers edit anything; members edit tasks they created or are assigned to. */
@@ -150,6 +174,7 @@ router.post('/projects/:projectId/tasks', async (req, res) => {
         progress === 100 ? new Date() : null, req.user.id],
     );
     for (const uid of assignees) await db.query('INSERT INTO task_assignees (task_id, user_id) VALUES (?,?)', [id, uid]);
+    await db.query('INSERT IGNORE INTO task_followers (task_id, user_id) VALUES (?,?)', [id, req.user.id]);
   });
   await logActivity({ companyId: project.company_id, projectId: project.id, userId: req.user.id, entityType: 'task', entityId: id, action: data.parent_id ? 'subtask.created' : 'task.created', summary: `${data.parent_id ? 'Added subtask' : 'Created task'} "${data.title}" in ${list.name}` });
   await notify(assignees, { type: 'task.assigned', title: `You were assigned "${data.title}" in ${project.title}`, link: `/projects/${project.id}/tasks?task=${id}`, actorId: req.user.id });
@@ -160,7 +185,7 @@ router.post('/projects/:projectId/tasks', async (req, res) => {
 
 router.get('/tasks/:id', async (req, res) => {
   const { task, project } = await loadTask(req.user, req.params.id);
-  const [[full], subtasks, comments, time, activity] = await Promise.all([
+  const [[full], subtasks, comments, time, activity, followers, reminders] = await Promise.all([
     query(`${TASK_SELECT} WHERE t.id = ?`, [task.id]).then(hydrate),
     query(`${TASK_SELECT} WHERE t.parent_id = ? ORDER BY t.position, t.created_at`, [task.id]).then(hydrate),
     query(
@@ -174,13 +199,16 @@ router.get('/tasks/:id', async (req, res) => {
          FROM activity_logs a LEFT JOIN users u ON u.id = a.user_id WHERE a.entity_id = ? ORDER BY a.created_at DESC LIMIT 50`,
       [task.id],
     ),
+    loadFollowers(task.id),
+    loadReminders(task.id, req.user.id),
   ]);
   const creator = task.created_by ? await one('SELECT id, full_name FROM users WHERE id = ?', [task.created_by]) : null;
   const assigneeIds = full.assignees.map((a) => a.id);
   let canEdit = true;
   try { assertCanEditTask(req.user, project, task, assigneeIds); } catch { canEdit = false; }
   res.json({
-    task: { ...full, description: task.description, creator, logged_minutes: Number(time.minutes), can_edit: canEdit, can_manage: canManageProject(req.user, project) },
+    task: { ...full, description: task.description, creator, logged_minutes: Number(time.minutes), can_edit: canEdit, can_manage: canManageProject(req.user, project),
+      followers, following: followers.some((f) => f.id === req.user.id), reminders },
     subtasks,
     comments,
     activity,
@@ -284,6 +312,19 @@ router.patch('/tasks/:id', async (req, res) => {
   if (set.title || set.due_date !== undefined || set.start_date !== undefined || set.description !== undefined) {
     await logActivity({ ...base, action: 'task.updated', summary: `Updated "${set.title || task.title}"` });
   }
+  if (set.due_date !== undefined && set.due_date !== task.due_date) await recomputeForTask(task.id, set.due_date);
+
+  // Tell watchers about changes that matter (newly added assignees already got their own notice).
+  const title = set.title || task.title;
+  let change = null;
+  if (set.completed_at !== undefined) change = nowCompleted ? `${req.user.full_name} completed "${title}"` : `${req.user.full_name} reopened "${title}"`;
+  else if (set.stage_id !== undefined) change = `${req.user.full_name} moved "${title}" to ${stages.find((x) => x.id === set.stage_id)?.name || 'no stage'}`;
+  else if (set.due_date !== undefined && set.due_date !== task.due_date) change = set.due_date ? `${req.user.full_name} changed the due date of "${title}" to ${set.due_date}` : `${req.user.full_name} removed the due date of "${title}"`;
+  if (change) {
+    const skip = newAssignees ? newAssignees.filter((id) => !assigneeIds.includes(id)) : [];
+    const watchers = (await watcherIds(task, newAssignees || assigneeIds)).filter((id) => !skip.includes(id));
+    await notify(watchers, { type: 'task.updated', title: change, link: `/projects/${project.id}/tasks?task=${task.id}`, actorId: req.user.id });
+  }
 
   const [updated] = await hydrate(await query(`${TASK_SELECT} WHERE t.id = ?`, [task.id]));
   realtime.toProject(project.id, 'task:changed', { projectId: project.id, taskId: task.id });
@@ -305,11 +346,84 @@ router.post('/tasks/:id/comments', async (req, res) => {
   const id = uuid();
   await query('INSERT INTO task_comments (id, task_id, user_id, body) VALUES (?,?,?,?)', [id, task.id, req.user.id, body]);
   await logActivity({ companyId: project.company_id, projectId: project.id, userId: req.user.id, entityType: 'task', entityId: task.id, action: 'task.commented', summary: `Commented on "${task.title}"` });
-  await notify([...assigneeIds, task.created_by], { type: 'task.comment', title: `${req.user.full_name} commented on "${task.title}"`, link: `/projects/${project.id}/tasks?task=${task.id}`, actorId: req.user.id });
+  await follow(task.id, req.user.id);
+  await notify(await watcherIds(task, assigneeIds), { type: 'task.comment', title: `${req.user.full_name} commented on "${task.title}"`, link: `/projects/${project.id}/tasks?task=${task.id}`, actorId: req.user.id });
   realtime.toProject(project.id, 'task:changed', { projectId: project.id, taskId: task.id });
   res.status(201).json({
     comment: { id, body, created_at: new Date().toISOString(), user_id: req.user.id, full_name: req.user.full_name, avatar_color: req.user.avatar_color },
   });
+});
+
+/* ---------------- followers ---------------- */
+
+router.post('/tasks/:id/follow', async (req, res) => {
+  const { task } = await loadTask(req.user, req.params.id);
+  await follow(task.id, req.user.id);
+  res.json({ followers: await loadFollowers(task.id), following: true });
+});
+
+router.delete('/tasks/:id/follow', async (req, res) => {
+  const { task } = await loadTask(req.user, req.params.id);
+  await query('DELETE FROM task_followers WHERE task_id = ? AND user_id = ?', [task.id, req.user.id]);
+  res.json({ followers: await loadFollowers(task.id), following: false });
+});
+
+/** Replace the follower list (people who can edit the task; followers must be project members). */
+router.put('/tasks/:id/followers', async (req, res) => {
+  const { task, project, assigneeIds } = await loadTask(req.user, req.params.id);
+  assertCanEditTask(req.user, project, task, assigneeIds);
+  const { user_ids } = validate(z.object({ user_ids: z.array(z.string()).max(100) }), req.body);
+  const ids = await assertProjectMembers(project.id, user_ids);
+  const before = (await query('SELECT user_id FROM task_followers WHERE task_id = ?', [task.id])).map((r) => r.user_id);
+  await tx(async (db) => {
+    await db.query('DELETE FROM task_followers WHERE task_id = ?', [task.id]);
+    for (const uid of ids) await db.query('INSERT INTO task_followers (task_id, user_id) VALUES (?,?)', [task.id, uid]);
+  });
+  const added = ids.filter((id) => !before.includes(id));
+  await notify(added, { type: 'task.updated', title: `${req.user.full_name} added you as a follower of "${task.title}"`, link: `/projects/${project.id}/tasks?task=${task.id}`, actorId: req.user.id });
+  realtime.toProject(project.id, 'task:changed', { projectId: project.id, taskId: task.id });
+  const followers = await loadFollowers(task.id);
+  res.json({ followers, following: followers.some((f) => f.id === req.user.id) });
+});
+
+/* ---------------- personal reminders ---------------- */
+
+router.get('/tasks/:id/reminders', async (req, res) => {
+  const { task } = await loadTask(req.user, req.params.id);
+  res.json({ reminders: await loadReminders(task.id, req.user.id) });
+});
+
+/** Either relative to the due date (offset_days + time, in your timezone) or at an exact moment (remind_at). */
+router.post('/tasks/:id/reminders', async (req, res) => {
+  const { task } = await loadTask(req.user, req.params.id);
+  const data = validate(z.union([
+    z.object({ offset_days: z.number().int().min(0).max(60), time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:MM') }),
+    z.object({ remind_at: z.string().datetime({ offset: true }) }),
+  ]), req.body);
+  const count = await one('SELECT COUNT(*) AS n FROM task_reminders WHERE task_id = ? AND user_id = ? AND sent_at IS NULL', [task.id, req.user.id]);
+  if (Number(count.n) >= 10) throw badRequest('You can have up to 10 reminders on a task');
+
+  let row;
+  if ('remind_at' in data) {
+    const at = new Date(data.remind_at);
+    if (at.getTime() < Date.now() - 60 * 1000) throw badRequest('Pick a time in the future');
+    row = { offset_days: null, remind_time: null, remind_at: at };
+  } else {
+    if (!task.due_date) throw badRequest('Set a due date first, or pick an exact date and time');
+    const at = relativeRemindAt(task.due_date, data.offset_days, data.time, req.user.timezone);
+    if (at.getTime() < Date.now()) throw badRequest('That reminder time has already passed');
+    row = { offset_days: data.offset_days, remind_time: data.time, remind_at: at };
+  }
+  await query('INSERT INTO task_reminders (id, task_id, user_id, offset_days, remind_time, remind_at) VALUES (?,?,?,?,?,?)',
+    [uuid(), task.id, req.user.id, row.offset_days, row.remind_time, row.remind_at]);
+  res.status(201).json({ reminders: await loadReminders(task.id, req.user.id) });
+});
+
+router.delete('/reminders/:id', async (req, res) => {
+  const r = await one('SELECT task_id FROM task_reminders WHERE id = ? AND user_id = ?', [req.params.id, req.user.id]);
+  if (!r) throw notFound('Reminder not found');
+  await query('DELETE FROM task_reminders WHERE id = ?', [req.params.id]);
+  res.json({ reminders: await loadReminders(r.task_id, req.user.id) });
 });
 
 module.exports = router;

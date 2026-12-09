@@ -361,3 +361,31 @@ CREATE TABLE IF NOT EXISTS chat_reactions (
   CONSTRAINT fk_cr_msg  FOREIGN KEY (message_id) REFERENCES chat_messages(id) ON DELETE CASCADE,
   CONSTRAINT fk_cr_user FOREIGN KEY (user_id)    REFERENCES users(id)         ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- People notified about a task without being assigned to it.
+CREATE TABLE IF NOT EXISTS task_followers (
+  task_id    CHAR(36) NOT NULL,
+  user_id    CHAR(36) NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (task_id, user_id),
+  KEY ix_task_followers_user (user_id),
+  CONSTRAINT fk_tf_task FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+  CONSTRAINT fk_tf_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Personal reminders. Relative reminders (offset_days + remind_time, in the user's timezone)
+-- follow the task's due date; remind_at is the computed UTC moment (NULL when the task has no due date).
+CREATE TABLE IF NOT EXISTS task_reminders (
+  id          CHAR(36)  NOT NULL PRIMARY KEY,
+  task_id     CHAR(36)  NOT NULL,
+  user_id     CHAR(36)  NOT NULL,
+  offset_days SMALLINT  NULL,
+  remind_time CHAR(5)   NULL,
+  remind_at   DATETIME  NULL,
+  sent_at     DATETIME  NULL,
+  created_at  DATETIME  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_reminders_due (sent_at, remind_at),
+  KEY ix_reminders_task_user (task_id, user_id),
+  CONSTRAINT fk_rem_task FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+  CONSTRAINT fk_rem_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
