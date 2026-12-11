@@ -12,12 +12,12 @@ if (config.smtp.host) {
 }
 
 /** Send an email, or print it to the console when SMTP is not configured (local dev). */
-async function sendMail({ to, subject, text, html }) {
+async function sendMail({ to, subject, text, html, replyTo }) {
   if (!transport) {
-    console.log(`\n--- email (SMTP not configured) ---\nTo: ${to}\nSubject: ${subject}\n\n${text}\n----------------------------------\n`);
+    console.log(`\n--- email (SMTP not configured) ---\nTo: ${to}\n${replyTo ? `Reply-To: ${replyTo}\n` : ''}Subject: ${subject}\n\n${text}\n----------------------------------\n`);
     return { delivered: false };
   }
-  await transport.sendMail({ from: config.smtp.from, to, subject, text, html });
+  await transport.sendMail({ from: config.smtp.from, to, subject, text, html, replyTo: replyTo || undefined });
   return { delivered: true };
 }
 
@@ -44,19 +44,21 @@ function layout({ heading, body, ctaLabel, ctaUrl, footer }) {
   </td></tr></table></body></html>`;
 }
 
-function notificationEmail({ to, subject, heading, body, link }) {
+function notificationEmail({ to, subject, heading, body, link, replyTo }) {
   const url = link ? `${config.clientOrigin}${link}` : `${config.clientOrigin}/me`;
+  const replyHint = replyTo ? 'Reply to this email to post your reply in Workhub.' : '';
   return {
     to,
     subject,
-    text: `${heading}\n\n${body ? `${body}\n\n` : ''}Open: ${url}\n\nChange which emails you get: ${config.clientOrigin}/settings?tab=email\n`,
-    html: layout({ heading, body, ctaLabel: 'Open in Workhub', ctaUrl: url }),
+    replyTo,
+    text: `${heading}\n\n${body ? `${body}\n\n` : ''}Open: ${url}\n${replyHint ? `\n${replyHint}\n` : ''}\nChange which emails you get: ${config.clientOrigin}/settings?tab=email\n`,
+    html: layout({ heading, body, ctaLabel: 'Open in Workhub', ctaUrl: url, footer: replyHint ? `${replyHint} You can change which emails you get in Settings → Email preferences.` : undefined }),
   };
 }
 
 function inviteEmail({ name, email, password, companyName, role }) {
   const loginUrl = `${config.clientOrigin}/login`;
-  const roleText = role === 'admin' ? 'Company Admin' : 'a team member';
+  const roleText = role === 'admin' ? 'Company Admin' : role === 'client' ? 'a client' : role === 'guest' ? 'a guest' : 'a team member';
   const text = `Hi ${name},\n\nYou've been added to ${companyName} as ${roleText}.\n\nSign in: ${loginUrl}\nEmail: ${email}\nTemporary password: ${password}\n\nYou'll be asked to choose a new password after signing in.\n`;
   return {
     to: email,

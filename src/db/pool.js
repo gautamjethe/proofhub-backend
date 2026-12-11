@@ -10,6 +10,9 @@ const pool = mysql.createPool({
   namedPlaceholders: false,
 });
 
+// Store and compare times in UTC, matching `timezone: 'Z'` above, whatever the server's own zone is.
+pool.pool.on('connection', (conn) => conn.query("SET time_zone = '+00:00'"));
+
 /** Run a query and return rows. */
 async function query(sql, params = []) {
   const [rows] = await pool.query(sql, params);

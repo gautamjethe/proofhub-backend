@@ -10,6 +10,9 @@ const config = {
   port: Number(process.env.PORT || 4000),
   clientOrigin: process.env.CLIENT_ORIGIN || 'http://localhost:3000',
   isProd: process.env.NODE_ENV === 'production',
+  // How many proxies sit in front of the API (used to find the client's IP for IP restrictions and throttling).
+  // 1 = the Next.js app calls the API directly (Railway private networking). Add one per extra proxy.
+  trustProxy: Number(process.env.TRUST_PROXY ?? 1),
   db: {
     host: process.env.DB_HOST || '127.0.0.1',
     port: Number(process.env.DB_PORT || 3306),
@@ -25,6 +28,12 @@ const config = {
   google: {
     clientId: process.env.GOOGLE_CLIENT_ID || '',
     clientSecret: process.env.GOOGLE_CLIENT_SECRET || '',
+  },
+  // Optional email-in: an inbound-email provider (Mailgun, SendGrid, Postmark…) posts received mail to
+  // <API>/api/inbound/email?secret=INBOUND_EMAIL_SECRET for addresses at INBOUND_EMAIL_DOMAIN.
+  inbound: {
+    domain: (process.env.INBOUND_EMAIL_DOMAIN || '').trim().toLowerCase(),
+    secret: process.env.INBOUND_EMAIL_SECRET || '',
   },
   smtp: {
     host: process.env.SMTP_HOST || '',

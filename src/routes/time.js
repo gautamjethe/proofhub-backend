@@ -3,7 +3,7 @@ const { z } = require('zod');
 const { query, one, tx } = require('../db/pool');
 const { validate } = require('../utils/validate');
 const { badRequest, forbidden, notFound } = require('../utils/errors');
-const { projectVisibility, getVisibleProject, canManageProject } = require('../middleware/access');
+const { projectVisibility, getVisibleProject, canManageProject, can, assertCan } = require('../middleware/access');
 const { uuid } = require('../utils/ids');
 const { today } = require('../utils/format');
 const { logActivity } = require('../utils/activity');
@@ -13,7 +13,7 @@ const dateRe = /^\d{4}-\d{2}-\d{2}$/;
 const fmt = (m) => { const h = Math.floor(m / 60); const mm = m % 60; return h && mm ? `${h}h ${mm}m` : h ? `${h}h` : `${mm}m`; };
 
 /** Regular users only ever see their own time (RBAC); managers see the whole project. */
-const seesAllProjectTime = (user, project) => canManageProject(user, project);
+const seesAllProjectTime = (user, project) => canManageProject(user, project) || can(user, 'time.view_all');
 
 /** Projects you can log time against ("timesheets"), with running totals. */
 router.get('/time/timesheets', async (req, res) => {
@@ -104,6 +104,7 @@ const logSchema = z.object({
 });
 
 router.post('/time', async (req, res) => {
+  assertCan(req.user, 'time.log');
   const data = validate(logSchema, req.body);
   const duration = data.hours * 60 + data.minutes;
   if (duration <= 0) throw badRequest('Enter hours or minutes', { hours: 'Enter a duration greater than zero' });

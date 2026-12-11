@@ -4,7 +4,7 @@ const { z } = require('zod');
 const { query, one } = require('../db/pool');
 const { validate } = require('../utils/validate');
 const { forbidden, notFound, badRequest } = require('../utils/errors');
-const { projectVisibility, isOwner } = require('../middleware/access');
+const { projectVisibility, isOwner, isExternal, can, peopleVisibility } = require('../middleware/access');
 const { uuid } = require('../utils/ids');
 const { today } = require('../utils/format');
 const { TASK_SELECT, hydrate } = require('./tasks');
@@ -71,7 +71,7 @@ const companyOf = (req) => {
 };
 
 router.get('/announcements', async (req, res) => {
-  if (isOwner(req.user) && !req.query.company_id) return res.json({ announcements: [] });
+  if ((isOwner(req.user) && !req.query.company_id) || isExternal(req.user)) return res.json({ announcements: [] });
   const rows = await query(
     `SELECT a.*, u.full_name, u.avatar_color FROM announcements a JOIN users u ON u.id = a.user_id
       WHERE a.company_id = ? ORDER BY a.pinned DESC, a.created_at DESC LIMIT 30`,
@@ -81,7 +81,7 @@ router.get('/announcements', async (req, res) => {
 });
 
 router.post('/announcements', async (req, res) => {
-  if (req.user.role === 'user') throw forbidden('Only admins can post announcements');
+  if (!can(req.user, 'announcements.post')) throw forbidden('Your role doesn\'t allow posting announcements');
   const data = validate(z.object({ title: z.string().trim().min(1).max(200), body: z.string().max(5000).optional(), company_id: z.string().optional() }), req.body);
   const companyId = companyOf(req);
   const id = uuid();
@@ -91,7 +91,7 @@ router.post('/announcements', async (req, res) => {
 });
 
 async function loadAnnouncement(req) {
-  if (req.user.role === 'user') throw forbidden();
+  if (!can(req.user, 'announcements.post')) throw forbidden();
   const a = await one('SELECT * FROM announcements WHERE id = ?', [req.params.id]);
   if (!a || (!isOwner(req.user) && a.company_id !== req.user.company_id)) throw notFound();
   return a;
@@ -156,13 +156,13 @@ router.get('/search', async (req, res) => {
     );
     return res.json({ projects: recent, people: [], tasks: [] });
   }
-  const peopleWhere = isOwner(req.user) ? "u.role <> 'owner'" : 'u.company_id = ?';
-  const [projects, people, tasks] = await Promise.all([
+  const people = peopleVisibility(req.user);
+  const [projects, peopleRows, tasks] = await Promise.all([
     query(`SELECT p.id, p.title, p.color FROM projects p WHERE ${vis.sql} AND p.archived_at IS NULL AND p.title LIKE ? ORDER BY p.title LIMIT 8`, [...vis.params, like]),
     query(
       `SELECT u.id, u.full_name, u.email, u.avatar_color, u.title FROM users u
-        WHERE ${peopleWhere} AND u.is_active = 1 AND (u.full_name LIKE ? OR u.email LIKE ?) ORDER BY u.full_name LIMIT 8`,
-      isOwner(req.user) ? [like, like] : [req.user.company_id, like, like],
+        WHERE ${people.sql} AND u.is_active = 1 AND (u.full_name LIKE ? OR u.email LIKE ?) ORDER BY u.full_name LIMIT 8`,
+      [...people.params, like, like],
     ),
     query(
       `SELECT t.id, t.title, t.project_id, p.title AS project_title, p.color AS project_color, t.completed_at
@@ -171,7 +171,7 @@ router.get('/search', async (req, res) => {
       [...vis.params, like],
     ),
   ]);
-  res.json({ projects, people, tasks });
+  res.json({ projects, people: peopleRows, tasks });
 });
 
 module.exports = router;

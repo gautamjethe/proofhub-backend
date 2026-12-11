@@ -2,6 +2,8 @@ const jwt = require('jsonwebtoken');
 const config = require('../config');
 const { one } = require('../db/pool');
 const { unauthorized, forbidden } = require('../utils/errors');
+const { withPermissions } = require('../utils/permissions');
+const { ipAllowed } = require('../utils/ip');
 
 const COOKIE = 'wh_token';
 
@@ -35,8 +37,13 @@ function readToken(req) {
   return req.cookies?.[COOKIE] || null;
 }
 
-/** Load the session user, rejecting deactivated users and users of suspended/archived companies. */
-async function loadSessionUser(token, { purpose } = {}) {
+const IP_BLOCKED = 'Access from your network is not allowed by your company. Contact your admin.';
+
+/**
+ * Load the session user, rejecting deactivated users, users of suspended/archived companies and requests from
+ * outside the company's allowed IP ranges. The user gets `perms` (a Set) and `role_name`.
+ */
+async function loadSessionUser(token, { purpose, ip } = {}) {
   if (!token) throw unauthorized();
   let payload;
   try {
@@ -48,19 +55,21 @@ async function loadSessionUser(token, { purpose } = {}) {
   if ((payload.purpose || undefined) !== purpose) throw unauthorized();
   const user = await one(
     `SELECT u.id, u.company_id, u.full_name, u.email, u.role, u.title, u.phone, u.avatar_color, u.timezone,
-            u.date_format, u.theme, u.is_active, u.must_change_password, u.totp_enabled, u.google_sub, u.email_prefs,
-            c.name AS company_name, c.status AS company_status
+            u.date_format, u.theme, u.is_active, u.must_change_password, u.totp_enabled, u.google_sub, u.email_prefs, u.role_id,
+            c.name AS company_name, c.status AS company_status, c.ip_restrict, c.ip_restrict_admins, c.ip_allowlist
        FROM users u LEFT JOIN companies c ON c.id = u.company_id
       WHERE u.id = ?`,
     [payload.sub],
   );
   if (!user || !user.is_active) throw unauthorized('Account is deactivated');
   if (user.role !== 'owner' && user.company_status !== 'active') throw forbidden('Your company account is suspended');
-  return user;
+  if (ip !== undefined && !ipAllowed(user, ip)) throw unauthorized(IP_BLOCKED);
+  const { ip_allowlist, ...rest } = user; // eslint-disable-line no-unused-vars
+  return withPermissions(rest);
 }
 
 async function authenticate(req, _res, next) {
-  req.user = await loadSessionUser(readToken(req));
+  req.user = await loadSessionUser(readToken(req), { ip: req.ip });
   next();
 }
 
@@ -69,4 +78,4 @@ const requireRole = (...roles) => (req, _res, next) => {
   next();
 };
 
-module.exports = { COOKIE, signToken, signSocketToken, signMfaToken, verifyMfaToken, cookieOptions, readToken, loadSessionUser, authenticate, requireRole };
+module.exports = { IP_BLOCKED, COOKIE, signToken, signSocketToken, signMfaToken, verifyMfaToken, cookieOptions, readToken, loadSessionUser, authenticate, requireRole };

@@ -1,25 +1,40 @@
 const router = require('express').Router();
 const { z } = require('zod');
-const { query, one, tx } = require('../db/pool');
+const { query, one, tx, pool } = require('../db/pool');
 const { validate } = require('../utils/validate');
 const { badRequest, forbidden, notFound } = require('../utils/errors');
 const {
-  isOwner, isAdmin, projectVisibility, getVisibleProject, canManageProject, assertProjectMembers,
+  isOwner, isAdmin, projectVisibility, getVisibleProject, canManageProject, assertProjectMembers, projectAudienceIds, can, assertCan, isExternal,
 } = require('../middleware/access');
 const { uuid } = require('../utils/ids');
 const { placeholders, parseJson, today } = require('../utils/format');
 const { logActivity } = require('../utils/activity');
 const { notify } = require('../utils/notify');
+const { moveToTrash } = require('../utils/trash');
 const realtime = require('../realtime');
 const { relativeRemindAt, recomputeForTask } = require('../utils/reminders');
+const cf = require('../utils/customFields');
+const tpl = require('../utils/templates');
+const sched = require('../utils/schedule');
+const { notifyMentions } = require('../utils/mentions');
+const { maybeReceive, insertFiles, attachmentsFor, removeAttachments } = require('./files');
 
 const dateField = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD').nullable().optional();
+const recurrenceSchema = z.object({
+  freq: z.enum(['daily', 'weekly', 'monthly']),
+  interval: z.number().int().min(1).max(99).default(1),
+  weekdays: z.array(z.number().int().min(0).max(6)).max(7).optional(),
+  end_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+}).nullable().optional();
+const customValuesSchema = z.record(z.string(), z.union([z.string().max(1000), z.number(), z.null()])).optional();
 const labelSchema = z.array(z.object({ name: z.string().trim().min(1).max(40), color: z.string().max(16) })).max(20);
 
 /** Base SELECT used everywhere tasks are listed. */
 const TASK_SELECT = `
   SELECT t.id, t.project_id, t.tasklist_id, t.parent_id, t.title, t.stage_id, t.progress, t.start_date, t.due_date,
-         t.labels, t.position, t.completed_at, t.created_by, t.created_at, t.updated_at, t.estimated_minutes,
+         t.labels, t.position, t.completed_at, t.created_by, t.created_at, t.updated_at, t.estimated_minutes, t.recurrence,
+         (SELECT COUNT(*) FROM task_dependencies d JOIN tasks pt ON pt.id = d.predecessor_id
+           WHERE d.successor_id = t.id AND pt.completed_at IS NULL) AS blocked_by,
          s.name AS stage_name, s.color AS stage_color,
          tl.name AS tasklist_name, p.title AS project_title, p.color AS project_color,
          (SELECT COUNT(*) FROM tasks st WHERE st.parent_id = t.id) AS subtask_count,
@@ -39,8 +54,13 @@ async function hydrate(rows) {
   );
   const byTask = {};
   for (const a of assignees) (byTask[a.task_id] ||= []).push({ id: a.id, full_name: a.full_name, avatar_color: a.avatar_color });
+  const custom = await cf.valuesFor(ids);
   return rows.map((r) => ({
     ...r,
+    recurrence: parseJson(r.recurrence, null),
+    recurrence_label: r.recurrence ? sched.describeRecurrence(parseJson(r.recurrence, null)) : null,
+    blocked_by: Number(r.blocked_by || 0),
+    custom: custom[r.id] || {},
     labels: parseJson(r.labels, []),
     subtask_count: Number(r.subtask_count),
     subtask_done: Number(r.subtask_done),
@@ -82,7 +102,7 @@ async function loadReminders(taskId, userId) {
 
 /** Managers edit anything; members edit tasks they created or are assigned to. */
 function assertCanEditTask(user, project, task, assigneeIds) {
-  if (canManageProject(user, project)) return;
+  if (canManageProject(user, project) || can(user, 'tasks.edit_any')) return;
   if (task.created_by === user.id || assigneeIds.includes(user.id)) return;
   throw forbidden('You can only update tasks assigned to you');
 }
@@ -127,6 +147,7 @@ router.get('/tasks', async (req, res) => {
 });
 
 router.post('/projects/:projectId/tasks', async (req, res) => {
+  assertCan(req.user, 'tasks.create');
   const project = await getVisibleProject(req.user, req.params.projectId);
   if (project.archived_at) throw badRequest('Project is archived');
   const data = validate(z.object({
@@ -141,8 +162,28 @@ router.post('/projects/:projectId/tasks', async (req, res) => {
     labels: labelSchema.optional(),
     progress: z.number().int().min(0).max(100).optional(),
     estimated_minutes: z.number().int().min(0).max(1000000).optional(),
+    recurrence: recurrenceSchema,
+    custom_fields: customValuesSchema,
+    template_id: z.string().optional(),
   }), req.body);
+  // A task template fills in what the form left out, and adds its subtasks.
+  let template = null;
+  if (data.template_id) {
+    if (isExternal(req.user)) throw forbidden('Templates are only available to your team');
+    if (data.parent_id) throw badRequest('Templates make top-level tasks, not subtasks');
+    template = await tpl.loadTemplate(data.template_id, project.company_id, 'task');
+    if (!template) throw badRequest('Template not found');
+    const t = template.data;
+    if (data.description === undefined || data.description === null || data.description === '') data.description = t.description || null;
+    if (!data.labels?.length) data.labels = t.labels || [];
+    if (data.estimated_minutes === undefined) data.estimated_minutes = t.estimated_minutes || 0;
+    const byName = tpl.valuesById(t.custom, await cf.projectFields(project.id));
+    if (Object.keys(byName).length) data.custom_fields = { ...byName, ...(data.custom_fields || {}) };
+  }
   if (data.start_date && data.due_date && data.start_date > data.due_date) throw badRequest('Due date must be after start date');
+  if (data.recurrence && !data.due_date) throw badRequest('A repeating task needs a due date');
+  if (data.recurrence && data.parent_id) throw badRequest('Subtasks cannot repeat on their own; make the parent task repeat');
+  const fields = data.custom_fields ? await cf.projectFields(project.id) : [];
 
   let tasklistId = data.tasklist_id;
   if (data.parent_id) {
@@ -167,14 +208,16 @@ router.post('/projects/:projectId/tasks', async (req, res) => {
   const pos = (await one('SELECT COALESCE(MAX(position), -1) + 1 AS p FROM tasks WHERE tasklist_id = ?', [list.id])).p;
   await tx(async (db) => {
     await db.query(
-      `INSERT INTO tasks (id, project_id, tasklist_id, parent_id, title, description, stage_id, progress, start_date, due_date, labels, estimated_minutes, position, completed_at, created_by)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      `INSERT INTO tasks (id, project_id, tasklist_id, parent_id, title, description, stage_id, progress, start_date, due_date, labels, estimated_minutes, position, completed_at, created_by, recurrence)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [id, project.id, list.id, data.parent_id || null, data.title, data.description || null, stage?.id || null, progress,
         data.start_date || null, data.due_date || null, JSON.stringify(data.labels || []), data.estimated_minutes || 0, pos,
-        progress === 100 ? new Date() : null, req.user.id],
+        progress === 100 ? new Date() : null, req.user.id, data.recurrence ? JSON.stringify(data.recurrence) : null],
     );
     for (const uid of assignees) await db.query('INSERT INTO task_assignees (task_id, user_id) VALUES (?,?)', [id, uid]);
     await db.query('INSERT IGNORE INTO task_followers (task_id, user_id) VALUES (?,?)', [id, req.user.id]);
+    if (data.custom_fields) await cf.saveValues(db, id, fields, data.custom_fields);
+    if (template) await tpl.applyTaskSubtasks(db, { task: { id, project_id: project.id, tasklist_id: list.id }, data: template.data, userId: req.user.id });
   });
   await logActivity({ companyId: project.company_id, projectId: project.id, userId: req.user.id, entityType: 'task', entityId: id, action: data.parent_id ? 'subtask.created' : 'task.created', summary: `${data.parent_id ? 'Added subtask' : 'Created task'} "${data.title}" in ${list.name}` });
   await notify(assignees, { type: 'task.assigned', title: `You were assigned "${data.title}" in ${project.title}`, link: `/projects/${project.id}/tasks?task=${id}`, actorId: req.user.id });
@@ -185,7 +228,7 @@ router.post('/projects/:projectId/tasks', async (req, res) => {
 
 router.get('/tasks/:id', async (req, res) => {
   const { task, project } = await loadTask(req.user, req.params.id);
-  const [[full], subtasks, comments, time, activity, followers, reminders] = await Promise.all([
+  const [[full], subtasks, comments, time, activity, followers, reminders, predecessors, successors, customFields] = await Promise.all([
     query(`${TASK_SELECT} WHERE t.id = ?`, [task.id]).then(hydrate),
     query(`${TASK_SELECT} WHERE t.parent_id = ? ORDER BY t.position, t.created_at`, [task.id]).then(hydrate),
     query(
@@ -201,14 +244,29 @@ router.get('/tasks/:id', async (req, res) => {
     ),
     loadFollowers(task.id),
     loadReminders(task.id, req.user.id),
+    query(
+      `SELECT t.id, t.title, t.start_date, t.due_date, (t.completed_at IS NOT NULL) AS completed, d.lag_days
+         FROM task_dependencies d JOIN tasks t ON t.id = d.predecessor_id WHERE d.successor_id = ? ORDER BY t.due_date, t.title`,
+      [task.id],
+    ),
+    query(
+      `SELECT t.id, t.title, t.start_date, t.due_date, (t.completed_at IS NOT NULL) AS completed, d.lag_days
+         FROM task_dependencies d JOIN tasks t ON t.id = d.successor_id WHERE d.predecessor_id = ? ORDER BY t.start_date, t.title`,
+      [task.id],
+    ),
+    cf.projectFields(project.id),
   ]);
+  const depOut = (rows) => rows.map((r) => ({ ...r, completed: !!r.completed }));
+  const attachments = await attachmentsFor('task_comment_id', comments.map((c) => c.id));
+  for (const c of comments) c.attachments = attachments[c.id] || [];
   const creator = task.created_by ? await one('SELECT id, full_name FROM users WHERE id = ?', [task.created_by]) : null;
   const assigneeIds = full.assignees.map((a) => a.id);
   let canEdit = true;
   try { assertCanEditTask(req.user, project, task, assigneeIds); } catch { canEdit = false; }
   res.json({
     task: { ...full, description: task.description, creator, logged_minutes: Number(time.minutes), can_edit: canEdit, can_manage: canManageProject(req.user, project),
-      followers, following: followers.some((f) => f.id === req.user.id), reminders },
+      followers, following: followers.some((f) => f.id === req.user.id), reminders,
+      predecessors: depOut(predecessors), successors: depOut(successors), custom_fields: customFields },
     subtasks,
     comments,
     activity,
@@ -231,10 +289,12 @@ router.patch('/tasks/:id', async (req, res) => {
     assignee_ids: z.array(z.string()).max(50).optional(),
     position: z.number().int().min(0).optional(),
     estimated_minutes: z.number().int().min(0).max(1000000).optional(),
+    recurrence: recurrenceSchema,
+    custom_fields: customValuesSchema,
   }), req.body);
 
   const isManager = canManageProject(req.user, project);
-  if (data.assignee_ids && !isManager && task.created_by !== req.user.id) throw forbidden('Only the project manager can reassign this task');
+  if (data.assignee_ids && !isManager && !can(req.user, 'tasks.edit_any') && task.created_by !== req.user.id) throw forbidden('Only the project manager can reassign this task');
 
   const stages = await query('SELECT * FROM stages WHERE project_id = ? ORDER BY position', [project.id]);
   const doneStage = stages.find((s) => s.is_done);
@@ -245,6 +305,12 @@ router.patch('/tasks/:id', async (req, res) => {
   const start = set.start_date !== undefined ? set.start_date : task.start_date;
   const due = set.due_date !== undefined ? set.due_date : task.due_date;
   if (start && due && start > due) throw badRequest('Due date must be after start date');
+  if (data.recurrence !== undefined) {
+    if (data.recurrence && task.parent_id) throw badRequest('Subtasks cannot repeat on their own; make the parent task repeat');
+    if (data.recurrence && !due) throw badRequest('A repeating task needs a due date');
+    set.recurrence = data.recurrence ? JSON.stringify(data.recurrence) : null;
+  }
+  const fields = data.custom_fields ? await cf.projectFields(project.id) : [];
 
   if (data.tasklist_id && data.tasklist_id !== task.tasklist_id) {
     if (task.parent_id) throw badRequest('Move the parent task instead');
@@ -288,7 +354,10 @@ router.patch('/tasks/:id', async (req, res) => {
       await db.query('DELETE FROM task_assignees WHERE task_id = ?', [task.id]);
       for (const uid of newAssignees) await db.query('INSERT INTO task_assignees (task_id, user_id) VALUES (?,?)', [task.id, uid]);
     }
+    if (data.custom_fields) await cf.saveValues(db, task.id, fields, data.custom_fields);
   });
+  const datesChanged = (set.start_date !== undefined && set.start_date !== task.start_date) || (set.due_date !== undefined && set.due_date !== task.due_date);
+  const shifted = datesChanged ? await sched.cascadeDependents(pool, project.id, task.id) : [];
 
   // Audit trail: one entry per meaningful change.
   const base = { companyId: project.company_id, projectId: project.id, userId: req.user.id, entityType: 'task', entityId: task.id };
@@ -312,6 +381,19 @@ router.patch('/tasks/:id', async (req, res) => {
   if (set.title || set.due_date !== undefined || set.start_date !== undefined || set.description !== undefined) {
     await logActivity({ ...base, action: 'task.updated', summary: `Updated "${set.title || task.title}"` });
   }
+  if (set.recurrence !== undefined && set.recurrence !== task.recurrence) {
+    await logActivity({ ...base, action: 'task.recurrence', summary: set.recurrence ? `Set "${set.title || task.title}" to repeat ${sched.describeRecurrence(data.recurrence).toLowerCase()}` : `Stopped "${set.title || task.title}" repeating` });
+  }
+  if (data.custom_fields) await logActivity({ ...base, action: 'task.fields', summary: `Updated custom fields on "${set.title || task.title}"` });
+  for (const m of shifted) {
+    await recomputeForTask(m.id, m.due_date);
+    await logActivity({ ...base, entityId: m.id, action: 'task.rescheduled', summary: `Moved "${m.title}" ${m.shift} day${m.shift === 1 ? '' : 's'} later because "${set.title || task.title}" now ends later` });
+  }
+  let nextOccurrence = null;
+  if (set.completed_at) {
+    nextOccurrence = await spawnNextOccurrence(task.id, req.user);
+    await notifyUnblocked(task, project, req.user);
+  }
   if (set.due_date !== undefined && set.due_date !== task.due_date) await recomputeForTask(task.id, set.due_date);
 
   // Tell watchers about changes that matter (newly added assignees already got their own notice).
@@ -328,30 +410,49 @@ router.patch('/tasks/:id', async (req, res) => {
 
   const [updated] = await hydrate(await query(`${TASK_SELECT} WHERE t.id = ?`, [task.id]));
   realtime.toProject(project.id, 'task:changed', { projectId: project.id, taskId: task.id });
-  res.json({ task: updated });
+  res.json({ task: updated, shifted, next_occurrence: nextOccurrence });
 });
 
 router.delete('/tasks/:id', async (req, res) => {
   const { task, project } = await loadTask(req.user, req.params.id);
   if (!canManageProject(req.user, project) && task.created_by !== req.user.id) throw forbidden('Only the project manager or the task creator can delete this task');
-  await query('DELETE FROM tasks WHERE id = ?', [task.id]);
+  const trashId = await moveToTrash({ table: 'tasks', ids: [task.id], type: 'task', title: task.title, companyId: project.company_id, projectId: project.id, userId: req.user.id });
   await logActivity({ companyId: project.company_id, projectId: project.id, userId: req.user.id, entityType: 'task', entityId: task.id, action: 'task.deleted', summary: `Deleted "${task.title}"` });
   realtime.toProject(project.id, 'task:changed', { projectId: project.id, taskId: task.id });
-  res.json({ ok: true });
+  res.json({ ok: true, trash_id: trashId });
 });
 
 router.post('/tasks/:id/comments', async (req, res) => {
+  assertCan(req.user, 'comments.post');
   const { task, project, assigneeIds } = await loadTask(req.user, req.params.id);
-  const { body } = validate(z.object({ body: z.string().trim().min(1).max(10000) }), req.body);
+  const files = await maybeReceive(req, res);
+  const { body } = validate(z.object({ body: z.string().trim().max(10000).default('') }), req.body || {});
+  if (!body && !files.length) throw badRequest('Write a comment or attach a file');
   const id = uuid();
   await query('INSERT INTO task_comments (id, task_id, user_id, body) VALUES (?,?,?,?)', [id, task.id, req.user.id, body]);
+  if (files.length) await insertFiles(files, { company_id: project.company_id, project_id: project.id, task_comment_id: id, uploaded_by: req.user.id });
   await logActivity({ companyId: project.company_id, projectId: project.id, userId: req.user.id, entityType: 'task', entityId: task.id, action: 'task.commented', summary: `Commented on "${task.title}"` });
   await follow(task.id, req.user.id);
-  await notify(await watcherIds(task, assigneeIds), { type: 'task.comment', title: `${req.user.full_name} commented on "${task.title}"`, link: `/projects/${project.id}/tasks?task=${task.id}`, actorId: req.user.id });
+  const link = `/projects/${project.id}/tasks?task=${task.id}`;
+  const mentioned = await notifyMentions({ body, allowedIds: await projectAudienceIds(project), actor: req.user, where: `a comment on "${task.title}"`, link });
+  for (const uid of mentioned) await follow(task.id, uid);
+  await notify((await watcherIds(task, assigneeIds)).filter((id) => !mentioned.includes(id)), { type: 'task.comment', title: `${req.user.full_name} commented on "${task.title}"`, link: `/projects/${project.id}/tasks?task=${task.id}`, actorId: req.user.id });
   realtime.toProject(project.id, 'task:changed', { projectId: project.id, taskId: task.id });
   res.status(201).json({
-    comment: { id, body, created_at: new Date().toISOString(), user_id: req.user.id, full_name: req.user.full_name, avatar_color: req.user.avatar_color },
+    comment: { id, body, created_at: new Date().toISOString(), user_id: req.user.id, full_name: req.user.full_name, avatar_color: req.user.avatar_color,
+      attachments: (await attachmentsFor('task_comment_id', [id]))[id] || [] },
   });
+});
+
+router.delete('/task-comments/:id', async (req, res) => {
+  const c = await one('SELECT * FROM task_comments WHERE id = ?', [req.params.id]);
+  if (!c) throw notFound('Comment not found');
+  const { project } = await loadTask(req.user, c.task_id);
+  if (c.user_id !== req.user.id && !canManageProject(req.user, project)) throw forbidden('Only the author or project manager can delete this comment');
+  await removeAttachments('task_comment_id', [c.id]);
+  await query('DELETE FROM task_comments WHERE id = ?', [c.id]);
+  realtime.toProject(project.id, 'task:changed', { projectId: project.id, taskId: c.task_id });
+  res.json({ ok: true });
 });
 
 /* ---------------- followers ---------------- */
@@ -424,6 +525,290 @@ router.delete('/reminders/:id', async (req, res) => {
   if (!r) throw notFound('Reminder not found');
   await query('DELETE FROM task_reminders WHERE id = ?', [req.params.id]);
   res.json({ reminders: await loadReminders(r.task_id, req.user.id) });
+});
+
+/* ---------------- recurrence ---------------- */
+
+/** First stage that isn't a "done" stage, matched by name in another project when possible. */
+function openStageFor(stages, name) {
+  const byName = name && stages.find((x) => x.name.toLowerCase() === name.toLowerCase() && !x.is_done);
+  return byName || stages.find((x) => !x.is_done) || stages[0] || null;
+}
+
+/**
+ * When a repeating task is completed, create its next occurrence (with assignees, followers, custom
+ * fields, open copies of its subtasks and the same relative reminders) and move the rule onto it.
+ * The conditional UPDATE makes this safe against double completion.
+ */
+async function spawnNextOccurrence(taskId, actor) {
+  const task = await one('SELECT * FROM tasks WHERE id = ?', [taskId]);
+  if (!task?.recurrence || task.parent_id) return null;
+  const rule = parseJson(task.recurrence, null);
+  const anchor = task.due_date || task.start_date;
+  const nextDue = rule && anchor && sched.nextOccurrence(anchor, rule);
+  const claimed = await query('UPDATE tasks SET recurrence = NULL WHERE id = ? AND recurrence IS NOT NULL', [task.id]);
+  if (claimed.affectedRows !== 1 || !nextDue) return null;
+
+  const shift = sched.daysBetween(anchor, nextDue);
+  const move = (d) => (d ? sched.addDays(d, shift) : null);
+  const stages = await query('SELECT * FROM stages WHERE project_id = ? ORDER BY position', [task.project_id]);
+  const stage = openStageFor(stages);
+  const subtasks = await query('SELECT * FROM tasks WHERE parent_id = ? ORDER BY position, created_at', [task.id]);
+  const id = uuid();
+  await tx(async (db) => {
+    await db.query(
+      `INSERT INTO tasks (id, project_id, tasklist_id, parent_id, title, description, stage_id, progress, start_date, due_date, labels, estimated_minutes, position, created_by, recurrence)
+       VALUES (?,?,?,NULL,?,?,?,0,?,?,?,?,?,?,?)`,
+      [id, task.project_id, task.tasklist_id, task.title, task.description, stage?.id || null, move(task.start_date), move(task.due_date),
+        task.labels, task.estimated_minutes, task.position, task.created_by, task.recurrence],
+    );
+    await db.query('INSERT INTO task_assignees (task_id, user_id) SELECT ?, user_id FROM task_assignees WHERE task_id = ?', [id, task.id]);
+    await db.query('INSERT INTO task_followers (task_id, user_id) SELECT ?, user_id FROM task_followers WHERE task_id = ?', [id, task.id]);
+    await db.query('INSERT INTO task_field_values (task_id, field_id, value) SELECT ?, field_id, value FROM task_field_values WHERE task_id = ?', [id, task.id]);
+    for (const st of subtasks) {
+      const sid = uuid();
+      await db.query(
+        `INSERT INTO tasks (id, project_id, tasklist_id, parent_id, title, description, stage_id, progress, start_date, due_date, labels, estimated_minutes, position, created_by)
+         VALUES (?,?,?,?,?,?,?,0,?,?,?,?,?,?)`,
+        [sid, st.project_id, st.tasklist_id, id, st.title, st.description, stage?.id || null, move(st.start_date), move(st.due_date), st.labels, st.estimated_minutes, st.position, st.created_by],
+      );
+      await db.query('INSERT INTO task_assignees (task_id, user_id) SELECT ?, user_id FROM task_assignees WHERE task_id = ?', [sid, st.id]);
+    }
+  });
+  // Same "N days before at HH:MM" reminders, for whoever had set them.
+  const reminders = await query(
+    `SELECT DISTINCT r.user_id, r.offset_days, r.remind_time, u.timezone FROM task_reminders r JOIN users u ON u.id = r.user_id
+      WHERE r.task_id = ? AND r.offset_days IS NOT NULL`,
+    [task.id],
+  );
+  for (const r of reminders) {
+    const at = relativeRemindAt(move(task.due_date), r.offset_days, r.remind_time, r.timezone);
+    if (at && at.getTime() > Date.now()) {
+      await query('INSERT INTO task_reminders (id, task_id, user_id, offset_days, remind_time, remind_at) VALUES (?,?,?,?,?,?)', [uuid(), id, r.user_id, r.offset_days, r.remind_time, at]);
+    }
+  }
+  const project = await one('SELECT id, company_id, title FROM projects WHERE id = ?', [task.project_id]);
+  await logActivity({ companyId: project.company_id, projectId: project.id, userId: actor.id, entityType: 'task', entityId: id, action: 'task.recurred', summary: `Created the next "${task.title}" (due ${move(task.due_date)})` });
+  const assignees = (await query('SELECT user_id FROM task_assignees WHERE task_id = ?', [id])).map((r) => r.user_id);
+  await notify(assignees, { type: 'task.assigned', title: `Next "${task.title}" is due ${move(task.due_date)} in ${project.title}`, link: `/projects/${project.id}/tasks?task=${id}`, actorId: actor.id });
+  return { id, due_date: move(task.due_date) };
+}
+
+/** Tell the people on successor tasks when their last open predecessor is done. */
+async function notifyUnblocked(task, project, actor) {
+  const ready = await query(
+    `SELECT t.id, t.title, t.created_by FROM task_dependencies d JOIN tasks t ON t.id = d.successor_id
+      WHERE d.predecessor_id = ? AND t.completed_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM task_dependencies d2 JOIN tasks p2 ON p2.id = d2.predecessor_id
+                         WHERE d2.successor_id = t.id AND p2.completed_at IS NULL)`,
+    [task.id],
+  );
+  for (const t of ready) {
+    const assignees = (await query('SELECT user_id FROM task_assignees WHERE task_id = ?', [t.id])).map((r) => r.user_id);
+    await notify(assignees.length ? assignees : [t.created_by], {
+      type: 'task.unblocked', title: `"${t.title}" is ready to start: "${task.title}" was completed`,
+      link: `/projects/${project.id}/tasks?task=${t.id}`, actorId: actor.id,
+    });
+  }
+}
+
+/* ---------------- dependencies ---------------- */
+
+async function projectDeps(projectId) {
+  return query(
+    `SELECT d.predecessor_id, d.successor_id, d.lag_days FROM task_dependencies d JOIN tasks t ON t.id = d.successor_id WHERE t.project_id = ?`,
+    [projectId],
+  );
+}
+
+/** Link two tasks: { predecessor_id } makes this task wait for that one; { successor_id } the reverse. */
+router.post('/tasks/:id/dependencies', async (req, res) => {
+  const { task, project } = await loadTask(req.user, req.params.id);
+  const data = validate(z.object({
+    predecessor_id: z.string().optional(),
+    successor_id: z.string().optional(),
+    lag_days: z.number().int().min(-365).max(365).default(0),
+  }).refine((d) => !!d.predecessor_id !== !!d.successor_id, 'Give either predecessor_id or successor_id'), req.body);
+  const otherId = data.predecessor_id || data.successor_id;
+  const other = await one('SELECT * FROM tasks WHERE id = ? AND project_id = ?', [otherId, project.id]);
+  if (!other) throw badRequest('Both tasks must be in the same project');
+  const [predId, succId] = data.predecessor_id ? [other.id, task.id] : [task.id, other.id];
+  const successor = succId === task.id ? task : other;
+  const succAssignees = (await query('SELECT user_id FROM task_assignees WHERE task_id = ?', [successor.id])).map((r) => r.user_id);
+  assertCanEditTask(req.user, project, successor, succAssignees);
+  if (task.parent_id === other.id || other.parent_id === task.id) throw badRequest('A task and its own subtask cannot depend on each other');
+  const deps = (await projectDeps(project.id)).filter((d) => !(d.predecessor_id === predId && d.successor_id === succId));
+  if (sched.wouldCycle(deps, predId, succId)) throw badRequest('That link would create a loop: these tasks already depend on each other');
+  await query(
+    `INSERT INTO task_dependencies (predecessor_id, successor_id, lag_days, created_by) VALUES (?,?,?,?)
+     ON DUPLICATE KEY UPDATE lag_days = VALUES(lag_days)`,
+    [predId, succId, data.lag_days, req.user.id],
+  );
+  const shifted = await sched.cascadeDependents(pool, project.id, predId);
+  for (const m of shifted) await recomputeForTask(m.id, m.due_date);
+  const predTitle = predId === task.id ? task.title : other.title;
+  const succTitle = succId === task.id ? task.title : other.title;
+  await logActivity({ companyId: project.company_id, projectId: project.id, userId: req.user.id, entityType: 'task', entityId: succId, action: 'task.dependency', summary: `"${succTitle}" now waits for "${predTitle}"${shifted.length ? ` (moved ${shifted.length} task${shifted.length > 1 ? 's' : ''} later)` : ''}` });
+  realtime.toProject(project.id, 'task:changed', { projectId: project.id, taskId: succId });
+  res.status(201).json({ ok: true, shifted });
+});
+
+router.delete('/tasks/:id/dependencies/:predecessorId', async (req, res) => {
+  const { task, project, assigneeIds } = await loadTask(req.user, req.params.id);
+  assertCanEditTask(req.user, project, task, assigneeIds);
+  const r = await query('DELETE FROM task_dependencies WHERE successor_id = ? AND predecessor_id = ?', [task.id, req.params.predecessorId]);
+  if (!r.affectedRows) throw notFound('Link not found');
+  await logActivity({ companyId: project.company_id, projectId: project.id, userId: req.user.id, entityType: 'task', entityId: task.id, action: 'task.dependency_removed', summary: `Removed a dependency from "${task.title}"` });
+  realtime.toProject(project.id, 'task:changed', { projectId: project.id, taskId: task.id });
+  res.json({ ok: true });
+});
+
+/* ---------------- copy and move between projects ---------------- */
+
+const transferSchema = z.object({
+  task_ids: z.array(z.string()).min(1).max(200),
+  project_id: z.string(),
+  tasklist_id: z.string().optional(),
+  include_subtasks: z.boolean().default(true),
+  keep_assignees: z.boolean().default(true),
+  keep_dates: z.boolean().default(true),
+});
+
+async function transferTarget(user, data) {
+  const target = await getVisibleProject(user, data.project_id);
+  if (target.archived_at) throw badRequest('That project is archived');
+  const list = data.tasklist_id
+    ? await one('SELECT * FROM tasklists WHERE id = ? AND project_id = ?', [data.tasklist_id, target.id])
+    : await one('SELECT * FROM tasklists WHERE project_id = ? ORDER BY position LIMIT 1', [target.id]);
+  if (!list) throw badRequest('Choose a tasklist in the target project');
+  const [stages, members, fields] = await Promise.all([
+    query('SELECT * FROM stages WHERE project_id = ? ORDER BY position', [target.id]),
+    query('SELECT user_id FROM project_members WHERE project_id = ?', [target.id]).then((r) => new Set(r.map((x) => x.user_id))),
+    cf.projectFields(target.id),
+  ]);
+  return { target, list, stages, members, fields };
+}
+
+/** Stage in the target project: same name if it exists, else done/open by the task's state. */
+function mapStage(stages, srcStageName, completed) {
+  const same = srcStageName && stages.find((x) => x.name.toLowerCase() === srcStageName.toLowerCase());
+  if (same) return same;
+  return completed ? (stages.find((x) => x.is_done) || stages[0] || null) : openStageFor(stages);
+}
+
+router.post('/tasks/copy', async (req, res) => {
+  assertCan(req.user, 'tasks.create');
+  const data = validate(transferSchema, req.body);
+  const { target, list, stages, members, fields } = await transferTarget(req.user, data);
+  const idMap = new Map();
+  let pos = (await one('SELECT COALESCE(MAX(position), -1) + 1 AS p FROM tasks WHERE tasklist_id = ?', [list.id])).p;
+  const sources = [];
+  for (const taskId of [...new Set(data.task_ids)]) sources.push(await loadTask(req.user, taskId));
+
+  await tx(async (db) => {
+    const copyOne = async (src, srcProject, parentId, srcFields) => {
+      const id = uuid();
+      idMap.set(src.id, id);
+      const srcStage = src.stage_id ? await db.one('SELECT name FROM stages WHERE id = ?', [src.stage_id]) : null;
+      const stage = mapStage(stages, srcStage?.name, false);
+      await db.query(
+        `INSERT INTO tasks (id, project_id, tasklist_id, parent_id, title, description, stage_id, progress, start_date, due_date, labels, estimated_minutes, position, created_by, recurrence)
+         VALUES (?,?,?,?,?,?,?,0,?,?,?,?,?,?,?)`,
+        [id, target.id, list.id, parentId, src.title, src.description, stage?.id || null,
+          data.keep_dates ? src.start_date : null, data.keep_dates ? src.due_date : null, src.labels, src.estimated_minutes,
+          parentId ? src.position : pos++, req.user.id, parentId || !data.keep_dates ? null : src.recurrence],
+      );
+      if (data.keep_assignees) {
+        const rows = await db.query('SELECT user_id FROM task_assignees WHERE task_id = ?', [src.id]);
+        for (const a of rows) if (members.has(a.user_id)) await db.query('INSERT INTO task_assignees (task_id, user_id) VALUES (?,?)', [id, a.user_id]);
+      }
+      const values = (await cf.valuesFor([src.id]))[src.id];
+      await cf.saveValues(db, id, fields, cf.mapValues(values, srcFields, fields));
+      if (!parentId) await db.query('INSERT IGNORE INTO task_followers (task_id, user_id) VALUES (?,?)', [id, req.user.id]);
+      return id;
+    };
+    for (const { task, project } of sources) {
+      const srcFields = await cf.projectFields(project.id);
+      const newId = await copyOne(task, project, null, srcFields);
+      if (data.include_subtasks && !task.parent_id) {
+        const subs = await db.query('SELECT * FROM tasks WHERE parent_id = ? ORDER BY position, created_at', [task.id]);
+        for (const st of subs) await copyOne(st, project, newId, srcFields);
+      }
+    }
+    // Keep links between tasks that were copied together.
+    const ids = [...idMap.keys()];
+    if (ids.length > 1) {
+      const links = await db.query(`SELECT * FROM task_dependencies WHERE predecessor_id IN (${placeholders(ids)}) AND successor_id IN (${placeholders(ids)})`, [...ids, ...ids]);
+      for (const l of links) await db.query('INSERT IGNORE INTO task_dependencies (predecessor_id, successor_id, lag_days, created_by) VALUES (?,?,?,?)', [idMap.get(l.predecessor_id), idMap.get(l.successor_id), l.lag_days, req.user.id]);
+    }
+  });
+  const n = sources.length;
+  await logActivity({ companyId: target.company_id, projectId: target.id, userId: req.user.id, entityType: 'tasklist', entityId: list.id, action: 'task.copied', summary: n === 1 ? `Copied "${sources[0].task.title}" into ${list.name}` : `Copied ${n} tasks into ${list.name}` });
+  realtime.toProject(target.id, 'task:changed', { projectId: target.id });
+  res.status(201).json({ copied: n, task_ids: sources.map((x) => idMap.get(x.task.id)), project_id: target.id });
+});
+
+router.post('/tasks/move', async (req, res) => {
+  assertCan(req.user, 'tasks.create');
+  const data = validate(transferSchema.omit({ include_subtasks: true, keep_dates: true }), req.body);
+  const { target, list, stages, members, fields } = await transferTarget(req.user, data);
+  const sources = [];
+  for (const taskId of [...new Set(data.task_ids)]) {
+    const s = await loadTask(req.user, taskId);
+    if (s.task.parent_id) throw badRequest(`"${s.task.title}" is a subtask; move its parent task instead`);
+    if (!canManageProject(req.user, s.project) && s.task.created_by !== req.user.id) throw forbidden(`Only the project manager or the creator can move "${s.task.title}"`);
+    sources.push(s);
+  }
+  const movingIds = new Set();
+  for (const { task } of sources) {
+    movingIds.add(task.id);
+    for (const r of await query('SELECT id FROM tasks WHERE parent_id = ?', [task.id])) movingIds.add(r.id);
+  }
+  const all = [...movingIds];
+  let pos = (await one('SELECT COALESCE(MAX(position), -1) + 1 AS p FROM tasks WHERE tasklist_id = ?', [list.id])).p;
+
+  await tx(async (db) => {
+    for (const { task, project } of sources) {
+      const crossProject = project.id !== target.id;
+      const family = await db.query(`SELECT t.id, t.parent_id, t.completed_at, s.name AS stage_name FROM tasks t LEFT JOIN stages s ON s.id = t.stage_id WHERE t.id = ? OR t.parent_id = ?`, [task.id, task.id]);
+      const srcFields = crossProject ? await cf.projectFields(project.id) : fields;
+      for (const t of family) {
+        const stage = crossProject ? mapStage(stages, t.stage_name, !!t.completed_at) : null;
+        await db.query(
+          `UPDATE tasks SET project_id = ?, tasklist_id = ?${crossProject ? ', stage_id = ?' : ''}${t.parent_id ? '' : ', position = ?'} WHERE id = ?`,
+          [target.id, list.id, ...(crossProject ? [stage?.id || null] : []), ...(t.parent_id ? [] : [pos++]), t.id],
+        );
+        if (!crossProject) continue;
+        // People who aren't in the target project lose their place on the task.
+        const ids = [...members];
+        const notIn = ids.length ? `AND user_id NOT IN (${placeholders(ids)})` : '';
+        await db.query(`DELETE FROM task_assignees WHERE task_id = ? ${notIn}`, [t.id, ...ids]);
+        await db.query(`DELETE FROM task_followers WHERE task_id = ? ${notIn}`, [t.id, ...ids]);
+        await db.query(`DELETE FROM task_reminders WHERE task_id = ? ${notIn}`, [t.id, ...ids]);
+        const values = (await cf.valuesFor([t.id]))[t.id];
+        await db.query('DELETE FROM task_field_values WHERE task_id = ?', [t.id]);
+        await cf.saveValues(db, t.id, fields, cf.mapValues(values, srcFields, fields));
+        await db.query('UPDATE time_logs SET project_id = ? WHERE task_id = ?', [target.id, t.id]);
+        await db.query('DELETE FROM gantt_baseline_tasks WHERE task_id = ?', [t.id]);
+      }
+      if (crossProject) {
+        // Links can't cross projects: drop those to tasks that stay behind.
+        await db.query(
+          `DELETE FROM task_dependencies WHERE (predecessor_id IN (${placeholders(all)}) AND successor_id NOT IN (${placeholders(all)}))
+              OR (successor_id IN (${placeholders(all)}) AND predecessor_id NOT IN (${placeholders(all)}))`,
+          [...all, ...all, ...all, ...all],
+        );
+      }
+    }
+  });
+  for (const { task, project } of sources) {
+    const cross = project.id !== target.id;
+    await logActivity({ companyId: project.company_id, projectId: project.id, userId: req.user.id, entityType: 'task', entityId: task.id, action: 'task.moved', summary: cross ? `Moved "${task.title}" to ${target.title}` : `Moved "${task.title}" to ${list.name}` });
+    if (cross) await logActivity({ companyId: target.company_id, projectId: target.id, userId: req.user.id, entityType: 'task', entityId: task.id, action: 'task.moved_in', summary: `Moved "${task.title}" here from ${project.title}` });
+    realtime.toProject(project.id, 'task:changed', { projectId: project.id, taskId: task.id });
+  }
+  realtime.toProject(target.id, 'task:changed', { projectId: target.id });
+  res.json({ moved: sources.length, project_id: target.id });
 });
 
 module.exports = router;

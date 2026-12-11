@@ -5,13 +5,17 @@ const { validate } = require('../utils/validate');
 const { badRequest, forbidden, notFound } = require('../utils/errors');
 const {
   isOwner, isAdmin, resolveCompany, projectVisibility, getVisibleProject,
-  canManageProject, assertManageProject, assertCompanyUsers,
+  canManageProject, assertManageProject, assertCompanyUsers, can, isExternal,
 } = require('../middleware/access');
 const { uuid } = require('../utils/ids');
 const { placeholders } = require('../utils/format');
 const { logActivity } = require('../utils/activity');
 const { notify } = require('../utils/notify');
+const { moveToTrash } = require('../utils/trash');
 const realtime = require('../realtime');
+const tpl = require('../utils/templates');
+const sched = require('../utils/schedule');
+const { today } = require('../utils/format');
 
 const DEFAULT_STAGES = [
   { name: 'To-Do', color: '#475569', is_done: 0 },
@@ -32,7 +36,14 @@ const projectFields = {
   manager_id: z.string().nullable().optional(),
   estimated_hours: z.number().min(0).max(100000).optional(),
 };
-const canCreateProjects = (u) => isOwner(u) || isAdmin(u);
+const canCreateProjects = (u) => isOwner(u) || isAdmin(u) || (!isExternal(u) && can(u, 'projects.create'));
+
+/** Project managers must be on the team: clients and guests can't manage projects. */
+async function assertManagerAllowed(managerId) {
+  if (!managerId) return;
+  const m = await one('SELECT role FROM users WHERE id = ?', [managerId]);
+  if (m && (m.role === 'client' || m.role === 'guest')) throw badRequest('Clients and guests can\'t be project managers');
+}
 
 function checkDates(d) {
   if (d.start_date && d.end_date && d.start_date > d.end_date) throw badRequest('End date must be after start date');
@@ -90,19 +101,47 @@ router.get('/', async (req, res) => {
 });
 
 router.post('/', async (req, res) => {
-  if (!canCreateProjects(req.user)) throw forbidden('Only admins can create projects');
+  if (!canCreateProjects(req.user)) throw forbidden('Your role doesn\'t allow creating projects');
   const data = validate(z.object({
     ...projectFields,
     company_id: z.string().optional(),
     member_ids: z.array(z.string()).max(500).optional(),
+    template_id: z.string().optional(),
   }), req.body);
-  checkDates(data);
-  const companyId = resolveCompany(req.user, data.company_id);
+  const project = await createProject(req.user, data);
+  res.status(201).json({ project });
+});
+
+/** Shared by the form and CSV import: validates, creates default stages + tasklist, adds members, notifies. */
+async function createProject(user, data) {
+  const companyId = resolveCompany(user, data.company_id);
   if (!companyId) throw badRequest('company_id is required');
   const company = await one("SELECT id FROM companies WHERE id = ? AND status = 'active'", [companyId]);
   if (!company) throw badRequest('Company not found or not active');
 
-  const memberIds = await assertCompanyUsers(companyId, [...(data.member_ids || []), ...(data.manager_id ? [data.manager_id] : [])]);
+  // From a template: its outline fills the project, and its dates count from the start date (today by default).
+  let template = null;
+  if (data.template_id) {
+    if (isExternal(user)) throw forbidden('Templates are only available to your team');
+    template = await tpl.loadTemplate(data.template_id, companyId, 'project');
+    if (!template) throw badRequest('Template not found');
+    const t = template.data.project || {};
+    const summary = tpl.summarize('project', template.data);
+    data = {
+      ...data,
+      description: data.description ?? t.description ?? null,
+      category: data.category || t.category,
+      estimated_hours: data.estimated_hours ?? (t.estimated_minutes ? t.estimated_minutes / 60 : undefined),
+    };
+    if (!data.start_date && (summary.has_dates || t.duration_days !== null)) data.start_date = today(user.timezone);
+    if (!data.end_date && data.start_date && t.duration_days !== null && t.duration_days !== undefined) data.end_date = sched.addDays(data.start_date, t.duration_days);
+  }
+  checkDates(data);
+
+  await assertManagerAllowed(data.manager_id);
+  // Someone who isn't an admin keeps access to the project they create.
+  const creatorIds = !isOwner(user) && !isAdmin(user) && user.company_id === companyId ? [user.id] : [];
+  const memberIds = await assertCompanyUsers(companyId, [...(data.member_ids || []), ...(data.manager_id ? [data.manager_id] : []), ...creatorIds]);
   const id = uuid();
   const count = (await one('SELECT COUNT(*) AS n FROM projects WHERE company_id = ?', [companyId])).n;
   await tx(async (db) => {
@@ -110,18 +149,24 @@ router.post('/', async (req, res) => {
       `INSERT INTO projects (id, company_id, title, description, category, start_date, end_date, status, manager_id, estimated_minutes, color, created_by)
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
       [id, companyId, data.title, data.description || null, data.category || 'General', data.start_date || null, data.end_date || null,
-        data.status || 'active', data.manager_id || null, Math.round((data.estimated_hours || 0) * 60), PROJECT_COLORS[Number(count) % PROJECT_COLORS.length], req.user.id],
+        data.status || 'active', data.manager_id || null, Math.round((data.estimated_hours || 0) * 60), PROJECT_COLORS[Number(count) % PROJECT_COLORS.length], user.id],
     );
+    for (const uid of memberIds) await db.query('INSERT INTO project_members (project_id, user_id) VALUES (?,?)', [id, uid]);
+    if (template) {
+      const outline = { ...template.data, stages: template.data.stages?.length ? template.data.stages : DEFAULT_STAGES };
+      await tpl.applyProject(db, { projectId: id, data: outline, anchor: data.start_date || null, memberIds, userId: user.id });
+      return;
+    }
     for (const [i, s] of DEFAULT_STAGES.entries()) {
       await db.query('INSERT INTO stages (id, project_id, name, color, position, is_done) VALUES (?,?,?,?,?,?)', [uuid(), id, s.name, s.color, i, s.is_done]);
     }
-    await db.query('INSERT INTO tasklists (id, project_id, name, position, created_by) VALUES (?,?,?,?,?)', [uuid(), id, 'To-Do', 0, req.user.id]);
-    for (const uid of memberIds) await db.query('INSERT INTO project_members (project_id, user_id) VALUES (?,?)', [id, uid]);
+    const lists = data.tasklists?.length ? data.tasklists : ['To-Do'];
+    for (const [i, name] of lists.entries()) await db.query('INSERT INTO tasklists (id, project_id, name, position, created_by) VALUES (?,?,?,?,?)', [uuid(), id, name, i, user.id]);
   });
-  await logActivity({ companyId, projectId: id, userId: req.user.id, entityType: 'project', entityId: id, action: 'project.created', summary: `Created project ${data.title}` });
-  await notify(memberIds, { type: 'project.assigned', title: `You were added to ${data.title}`, link: `/projects/${id}/tasks`, actorId: req.user.id });
-  res.status(201).json({ project: await one('SELECT * FROM projects WHERE id = ?', [id]) });
-});
+  await logActivity({ companyId, projectId: id, userId: user.id, entityType: 'project', entityId: id, action: 'project.created', summary: template ? `Created project ${data.title} from the template "${template.name}"` : `Created project ${data.title}` });
+  await notify(memberIds, { type: 'project.assigned', title: `You were added to ${data.title}`, link: `/projects/${id}/tasks`, actorId: user.id });
+  return one('SELECT * FROM projects WHERE id = ?', [id]);
+}
 
 /** Categories in use, for the create/edit form. */
 router.get('/categories', async (req, res) => {
@@ -132,7 +177,7 @@ router.get('/categories', async (req, res) => {
 });
 
 router.post('/bulk', async (req, res) => {
-  if (!canCreateProjects(req.user)) throw forbidden();
+  if (!isOwner(req.user) && !isAdmin(req.user)) throw forbidden('Only admins can change projects in bulk');
   const data = validate(z.object({
     ids: z.array(z.string()).min(1).max(200),
     action: z.enum(['archive', 'unarchive', 'status', 'delete']),
@@ -148,9 +193,11 @@ router.post('/bulk', async (req, res) => {
     if (!data.status) throw badRequest('status is required');
     await query(`UPDATE projects SET status = ? WHERE id IN (${placeholders(ids)})`, [data.status, ...ids]);
   }
-  if (data.action === 'delete') await query(`DELETE FROM projects WHERE id IN (${placeholders(ids)})`, ids);
   for (const r of rows) {
-    if (data.action !== 'delete') {
+    if (data.action === 'delete') {
+      await moveToTrash({ table: 'projects', ids: [r.id], type: 'project', title: r.title, companyId: r.company_id, projectId: r.id, userId: req.user.id });
+      await logActivity({ companyId: r.company_id, userId: req.user.id, entityType: 'project', entityId: r.id, action: 'project.deleted', summary: `Moved project ${r.title} to the trash` });
+    } else {
       await logActivity({ companyId: r.company_id, projectId: r.id, userId: req.user.id, entityType: 'project', entityId: r.id, action: `project.${data.action}`, summary: `${data.action === 'status' ? `Changed status to ${data.status} for` : `${data.action[0].toUpperCase()}${data.action.slice(1)}d`} ${r.title}` });
     }
   }
@@ -174,6 +221,7 @@ router.get('/:id', async (req, res) => {
     one('SELECT 1 AS s FROM project_stars WHERE user_id = ? AND project_id = ?', [req.user.id, project.id]),
     one('SELECT name FROM companies WHERE id = ?', [project.company_id]),
   ]);
+  const customFields = await require('../utils/customFields').projectFields(project.id);
   await query(
     'INSERT INTO project_views (user_id, project_id, viewed_at) VALUES (?,?,NOW()) ON DUPLICATE KEY UPDATE viewed_at = NOW()',
     [req.user.id, project.id],
@@ -190,6 +238,7 @@ router.get('/:id', async (req, res) => {
     },
     stages: stages.map((s) => ({ ...s, is_done: !!s.is_done })),
     tasklists: tasklists.map((t) => ({ ...t, task_count: Number(t.task_count), done_count: Number(t.done_count) })),
+    custom_fields: customFields,
   });
 });
 
@@ -202,6 +251,7 @@ router.patch('/:id', async (req, res) => {
   }), req.body);
   checkDates({ start_date: data.start_date ?? project.start_date, end_date: data.end_date ?? project.end_date });
   if (data.manager_id) await assertCompanyUsers(project.company_id, [data.manager_id]);
+  await assertManagerAllowed(data.manager_id);
 
   const cols = ['title', 'description', 'category', 'start_date', 'end_date', 'status', 'manager_id'].filter((k) => data[k] !== undefined);
   const values = cols.map((k) => data[k]);
@@ -266,10 +316,10 @@ router.delete('/:id/star', async (req, res) => {
 
 router.delete('/:id', async (req, res) => {
   const project = await getVisibleProject(req.user, req.params.id);
-  if (!canCreateProjects(req.user)) throw forbidden('Only admins can delete projects');
-  await query('DELETE FROM projects WHERE id = ?', [project.id]);
-  await logActivity({ companyId: project.company_id, userId: req.user.id, entityType: 'project', entityId: project.id, action: 'project.deleted', summary: `Deleted project ${project.title}` });
-  res.json({ ok: true });
+  if (!isOwner(req.user) && !isAdmin(req.user)) throw forbidden('Only admins can delete projects');
+  const trashId = await moveToTrash({ table: 'projects', ids: [project.id], type: 'project', title: project.title, companyId: project.company_id, projectId: project.id, userId: req.user.id });
+  await logActivity({ companyId: project.company_id, userId: req.user.id, entityType: 'project', entityId: project.id, action: 'project.deleted', summary: `Moved project ${project.title} to the trash` });
+  res.json({ ok: true, trash_id: trashId });
 });
 
 /* ---------- stages ---------- */
@@ -343,11 +393,14 @@ router.patch('/tasklists/:listId', async (req, res) => {
 
 router.delete('/tasklists/:listId', async (req, res) => {
   const { list, project } = await loadTasklist(req);
-  await query('DELETE FROM tasklists WHERE id = ?', [list.id]);
+  const trashId = await moveToTrash({ table: 'tasklists', ids: [list.id], type: 'tasklist', title: list.name, companyId: project.company_id, projectId: project.id, userId: req.user.id });
   await logActivity({ companyId: project.company_id, projectId: project.id, userId: req.user.id, entityType: 'tasklist', entityId: list.id, action: 'tasklist.deleted', summary: `Deleted tasklist ${list.name}` });
   realtime.toProject(project.id, 'project:updated', { projectId: project.id });
-  res.json({ ok: true });
+  res.json({ ok: true, trash_id: trashId });
 });
 
 module.exports = router;
+module.exports.createProject = createProject;
+module.exports.canCreateProjects = canCreateProjects;
+module.exports.PROJECT_STATUSES = ['active', 'on_hold', 'under_review', 'closed'];
 module.exports.membersFor = membersFor;

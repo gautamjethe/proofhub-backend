@@ -9,6 +9,9 @@ const { validate } = require('../utils/validate');
 const { HttpError, unauthorized, forbidden, badRequest } = require('../utils/errors');
 const totp = require('../utils/totp');
 const { EMAIL_PREFS, readPrefs } = require('../utils/prefs');
+const { withPermissions } = require('../utils/permissions');
+const { ipAllowed } = require('../utils/ip');
+const { logActivity } = require('../utils/activity');
 const {
   COOKIE, signToken, signSocketToken, signMfaToken, verifyMfaToken, cookieOptions, authenticate,
 } = require('../middleware/auth');
@@ -18,6 +21,8 @@ const publicUser = (u) => ({
   role: u.role, title: u.title, phone: u.phone, avatar_color: u.avatar_color, timezone: u.timezone,
   date_format: u.date_format, theme: u.theme, must_change_password: !!u.must_change_password,
   two_factor_enabled: !!u.totp_enabled, google_linked: !!u.google_sub, email_prefs: readPrefs(u.email_prefs),
+  role_id: u.role_id || null, role_name: u.role_name || null, is_external: u.role === 'client' || u.role === 'guest',
+  permissions: u.perms ? [...u.perms] : [],
 });
 
 // Small in-memory throttle: 10 failures per key per 15 minutes (password and 2FA attempts).
@@ -34,12 +39,28 @@ function recordFailure(key) {
   else f.count++;
 }
 
-const USER_SQL = `SELECT u.*, c.name AS company_name, c.status AS company_status
+const USER_SQL = `SELECT u.*, c.name AS company_name, c.status AS company_status,
+                         c.ip_restrict, c.ip_restrict_admins, c.ip_allowlist
                     FROM users u LEFT JOIN companies c ON c.id = u.company_id`;
 
-function assertCanSignIn(user) {
+function assertCanSignIn(user, req) {
   if (!user.is_active) throw forbidden('Your account has been deactivated');
   if (user.role !== 'owner' && user.company_status !== 'active') throw forbidden('Your company account is suspended');
+  if (!ipAllowed(user, req.ip)) {
+    logBlocked(user, req.ip);
+    throw forbidden(`Sign-in from your network (${req.ip}) is not allowed by your company. Contact your admin.`);
+  }
+}
+
+/** Record refused sign-ins in the company activity log (at most once per user and IP per 10 minutes). */
+const blockedSeen = new Map();
+function logBlocked(user, ip) {
+  const key = `${user.id}|${ip}`;
+  if (Date.now() - (blockedSeen.get(key) || 0) < 10 * 60 * 1000) return;
+  blockedSeen.set(key, Date.now());
+  if (blockedSeen.size > 5000) blockedSeen.clear();
+  logActivity({ companyId: user.company_id, userId: user.id, entityType: 'user', entityId: user.id, action: 'security.ip_blocked',
+    summary: `Sign-in blocked from ${ip} (not in the allowed IP list)` }).catch(() => {});
 }
 
 function startSession(res, user) {
@@ -60,13 +81,13 @@ router.post('/login', async (req, res) => {
     recordFailure(key);
     throw unauthorized('Incorrect email or password');
   }
-  assertCanSignIn(user);
+  assertCanSignIn(user, req);
   failures.delete(key);
 
   // Second step: no session until a valid authenticator or recovery code is given.
   if (user.totp_enabled) return res.json({ mfa_required: true, mfa_token: signMfaToken(user) });
   startSession(res, user);
-  res.json({ user: publicUser(user) });
+  res.json({ user: publicUser(await withPermissions(user)) });
 });
 
 /** Second sign-in step: exchange the short-lived MFA token + a TOTP or recovery code for a session. */
@@ -79,14 +100,14 @@ router.post('/2fa/login', async (req, res) => {
 
   const user = await one(`${USER_SQL} WHERE u.id = ?`, [userId]);
   if (!user || !user.totp_enabled) throw unauthorized('Sign-in expired. Please start again.');
-  assertCanSignIn(user);
+  assertCanSignIn(user, req);
   if (!(await checkSecondFactor(user, code))) {
     recordFailure(key);
     throw unauthorized('That code is not valid');
   }
   failures.delete(key);
   startSession(res, user);
-  res.json({ user: publicUser(user) });
+  res.json({ user: publicUser(await withPermissions(user)) });
 });
 
 /** Accepts a 6-digit authenticator code (no replays) or an unused recovery code (consumed on use). */
@@ -276,6 +297,7 @@ router.get('/google/callback', async (req, res) => {
   }
   if (!user.is_active) return fail(res, 'deactivated');
   if (user.role !== 'owner' && user.company_status !== 'active') return fail(res, 'suspended');
+  if (!ipAllowed(user, req.ip)) { logBlocked(user, req.ip); return fail(res, 'ip_blocked'); }
   if (user.totp_enabled) return res.redirect(`/login?mfa=${encodeURIComponent(signMfaToken(user))}`);
   startSession(res, user);
   res.redirect('/me');

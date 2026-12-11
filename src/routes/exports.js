@@ -102,4 +102,75 @@ router.get('/reports/time/export.xlsx', async (req, res) => {
   await send(res, wb, `time-report-${r.range.from}-to-${r.range.to}.xlsx`);
 });
 
+/** Gantt as a spreadsheet: a task table with dependencies, critical path and baseline variance, plus a timeline drawn in cells. */
+router.get('/projects/:projectId/gantt/export.xlsx', async (req, res) => {
+  const { ganttData } = require('./planning');
+  const sched = require('../utils/schedule');
+  const g = await ganttData(req.user, req.params.projectId, req.query.baseline);
+  const p = g.project;
+  const lists = await query('SELECT id, name FROM tasklists WHERE project_id = ? ORDER BY position, created_at', [p.id]);
+  const top = g.tasks.filter((t) => !t.parent_id);
+  const ordered = lists.flatMap((l) => top.filter((t) => t.tasklist_id === l.id));
+  const critical = new Set(g.critical);
+  const titleOf = new Map(g.tasks.map((t) => [t.id, t.title]));
+  const preds = (id) => g.dependencies.filter((d) => d.successor_id === id)
+    .map((d) => `${titleOf.get(d.predecessor_id) || '?'}${d.lag_days ? ` (+${d.lag_days}d)` : ''}`).join('; ');
+
+  const wb = newBook();
+  const ws = wb.addWorksheet('Gantt');
+  const base = [
+    ['Tasklist', 16], ['Task', 36], ['Assignees', 22], ['Start', 11], ['Due', 11], ['Days', 6], ['Progress %', 10], ['Stage', 12],
+    ['Waits for', 28], ['Critical', 8], ['Float (days)', 10],
+    ...(g.baseline ? [['Baseline start', 13], ['Baseline due', 13], ['Slip (days)', 10]] : []),
+  ];
+  // Timeline: days for short plans, weeks for long ones.
+  const spans = ordered.map(sched.span).filter(Boolean);
+  const minD = spans.reduce((m, s) => (s.start < m ? s.start : m), spans[0]?.start || new Date().toISOString().slice(0, 10));
+  const maxD = spans.reduce((m, s) => (s.end > m ? s.end : m), spans[0]?.end || minD);
+  const byWeek = sched.daysBetween(minD, maxD) > 120;
+  const first = byWeek ? sched.addDays(minD, -((sched.dow(minD) + 6) % 7)) : minD;
+  const buckets = [];
+  for (let d = first; d <= maxD && buckets.length < 400; d = sched.addDays(d, byWeek ? 7 : 1)) buckets.push(d);
+  ws.columns = [...base.map(([header, width]) => ({ header, width })), ...buckets.map((d) => ({ header: byWeek ? d.slice(5) : d.slice(8), width: byWeek ? 6 : 3.2 }))];
+  const header = ws.getRow(1);
+  header.font = { bold: true };
+  header.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEEF0F4' } };
+  buckets.forEach((d, i) => {
+    const c = header.getCell(base.length + 1 + i);
+    c.alignment = { textRotation: byWeek ? 90 : 0, horizontal: 'center' };
+    c.note = byWeek ? `Week of ${d}` : d;
+  });
+  const argb = (hex) => `FF${String(hex || '#64748b').replace('#', '').toUpperCase()}`;
+  for (const t of ordered) {
+    const s = sched.span(t);
+    const b = g.baseline?.tasks[t.id];
+    const listName = lists.find((l) => l.id === t.tasklist_id)?.name || '';
+    const slip = b?.due_date && t.due_date ? sched.daysBetween(b.due_date, t.due_date) : '';
+    const row = ws.addRow([
+      cell(listName), cell(t.title), cell(t.assignees.map((a) => a.full_name).join(', ')), t.start_date || '', t.due_date || '',
+      s ? sched.daysBetween(s.start, s.end) + 1 : '', t.progress, cell(t.stage_name || ''), cell(preds(t.id)),
+      critical.has(t.id) ? 'Yes' : '', g.float[t.id] ?? '',
+      ...(g.baseline ? [b?.start_date || '', b?.due_date || '', slip] : []),
+    ]);
+    if (critical.has(t.id)) row.getCell(2).font = { bold: true, color: { argb: 'FFB91C1C' } };
+    if (!s) continue;
+    buckets.forEach((d, i) => {
+      const bucketEnd = byWeek ? sched.addDays(d, 6) : d;
+      if (s.start > bucketEnd || s.end < d) return;
+      const color = t.completed ? '#16a34a' : critical.has(t.id) ? '#dc2626' : t.stage_color || '#6366f1';
+      row.getCell(base.length + 1 + i).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: argb(color) } };
+    });
+  }
+  ws.views = [{ state: 'frozen', xSplit: 2, ySplit: 1 }];
+  keyValueSheet(wb, 'Summary', [
+    ['Project', p.title], ['Planned end (open tasks)', g.end || ''], ['Project end date', p.end_date || ''],
+    ['Tasks on the critical path', g.critical.length], ['Dependencies', g.dependencies.length],
+    ['Baseline', g.baseline ? `${g.baseline.name} (${new Date(g.baseline.created_at).toISOString().slice(0, 10)})` : 'None'],
+    ['Timeline', byWeek ? 'One column per week (header = Monday, MM-DD)' : 'One column per day (header = day of month)'],
+    ['Colours', 'Red = critical path, green = completed, otherwise the stage colour'],
+    ['Generated', new Date().toISOString().replace('T', ' ').slice(0, 16)],
+  ]);
+  await send(res, wb, `${safeName(p.title)}-gantt.xlsx`);
+});
+
 module.exports = router;

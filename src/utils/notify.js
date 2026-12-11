@@ -4,6 +4,7 @@ const { placeholders } = require('./format');
 const { TYPE_TO_PREF, readPrefs } = require('./prefs');
 const { queueMail, notificationEmail } = require('./mailer');
 const realtime = require('../realtime');
+const { replyAddressForLink } = require('./inbound');
 
 /**
  * Create an in-app notification for each user (except the actor), push it live, and email the
@@ -28,7 +29,7 @@ async function notify(userIds, { type, title, link = null, actorId = null, email
     const users = await query(`SELECT id, email, email_prefs FROM users WHERE is_active = 1 AND id IN (${placeholders(targets)})`, targets);
     for (const u of users) {
       if (!readPrefs(u.email_prefs)[pref]) continue;
-      queueMail(notificationEmail({ to: u.email, subject: email?.subject || title, heading: title, body: email?.body, link }));
+      queueMail(notificationEmail({ to: u.email, subject: email?.subject || title, heading: title, body: email?.body, link, replyTo: replyAddressForLink(link) }));
     }
   } catch (err) {
     console.error('notify email failed', err.message);

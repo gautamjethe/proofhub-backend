@@ -1,6 +1,6 @@
 const router = require('express').Router();
 const { query, one } = require('../db/pool');
-const { isOwner, isAdmin, resolveCompany, getVisibleProject, canManageProject } = require('../middleware/access');
+const { isOwner, resolveCompany, getVisibleProject, canManageProject, can, seesCompany } = require('../middleware/access');
 const { today, parseJson } = require('../utils/format');
 const { membersFor } = require('./projects');
 
@@ -48,7 +48,7 @@ function seriesRange(project, tasks) {
 async function projectReport(reqUser, projectId) {
   const req = { user: reqUser };
   const project = await getVisibleProject(req.user, projectId);
-  const seeAllTime = canManageProject(req.user, project);
+  const seeAllTime = canManageProject(req.user, project) || can(req.user, 'time.view_all');
   const tasks = await projectTasks(project.id);
   const total = tasks.length;
   const done = tasks.filter((t) => t.completed_at).length;
@@ -165,7 +165,7 @@ async function activityFeed(user, { where, params, before, limit }) {
   return rows.map((r) => {
     const meta = parseJson(r.meta, null);
     // Members only see the details of their own time entries.
-    const hide = r.entity_type === 'time' && user.role === 'user' && r.user_id !== user.id;
+    const hide = r.entity_type === 'time' && !seesCompany(user) && !can(user, 'time.view_all') && r.user_id !== user.id;
     return { ...r, meta: hide ? null : meta };
   });
 }
@@ -174,7 +174,7 @@ router.get('/projects/:projectId/activity', async (req, res) => {
   const project = await getVisibleProject(req.user, req.params.projectId);
   const where = ['a.project_id = ?'];
   const params = [project.id];
-  if (req.user.role === 'user' && !canManageProject(req.user, project)) {
+  if (!seesCompany(req.user) && !canManageProject(req.user, project) && !can(req.user, 'time.view_all')) {
     where.push("(a.entity_type <> 'time' OR a.user_id = ?)");
     params.push(req.user.id);
   }
@@ -187,12 +187,12 @@ router.get('/activity', async (req, res) => {
   const params = [];
   if (isOwner(req.user)) {
     if (req.query.company_id) { where.push('a.company_id = ?'); params.push(req.query.company_id); } else where.push('1=1');
-  } else if (isAdmin(req.user)) {
+  } else if (seesCompany(req.user)) {
     where.push('a.company_id = ?'); params.push(req.user.company_id);
   } else {
     where.push('a.user_id = ?'); params.push(req.user.id);
   }
-  if (req.query.user_id && req.user.role !== 'user') { where.push('a.user_id = ?'); params.push(req.query.user_id); }
+  if (req.query.user_id && seesCompany(req.user)) { where.push('a.user_id = ?'); params.push(req.query.user_id); }
   res.json({ activity: await activityFeed(req.user, { where, params, before: req.query.before, limit: req.query.limit }) });
 });
 
@@ -209,7 +209,7 @@ async function timeReport(reqUser, q, { entriesLimit = 500 } = {}) {
   const params = [from, to];
   const companyId = resolveCompany(req.user, req.query.company_id);
   if (companyId) { where.push('t.company_id = ?'); params.push(companyId); }
-  if (req.user.role === 'user') { where.push('t.user_id = ?'); params.push(req.user.id); } else if (req.query.user_id) { where.push('t.user_id = ?'); params.push(req.query.user_id); }
+  if (!seesCompany(req.user)) { where.push('t.user_id = ?'); params.push(req.user.id); } else if (req.query.user_id) { where.push('t.user_id = ?'); params.push(req.query.user_id); }
   if (req.query.project_id) { where.push('t.project_id = ?'); params.push(req.query.project_id); }
   if (req.query.billing_status) { where.push('t.billing_status = ?'); params.push(req.query.billing_status); }
   const W = where.join(' AND ');
@@ -249,7 +249,7 @@ async function timeReport(reqUser, q, { entriesLimit = 500 } = {}) {
   const num = (rows, keys) => rows.map((r) => ({ ...r, ...Object.fromEntries(keys.map((k) => [k, Number(r[k])])) }));
   return {
     range: { from, to },
-    scope: req.user.role === 'user' ? 'own' : companyId ? 'company' : 'platform',
+    scope: !seesCompany(req.user) ? 'own' : companyId ? 'company' : 'platform',
     totals: { total_minutes: Number(totals.total), billable_minutes: Number(totals.billable), users: Number(totals.users), projects: Number(totals.projects), entries: Number(totals.entries) },
     by_user: num(byUser, ['minutes', 'projects', 'days']),
     by_project: num(byProject, ['minutes', 'users']),
